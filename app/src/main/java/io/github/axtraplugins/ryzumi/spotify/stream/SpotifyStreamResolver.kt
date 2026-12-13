@@ -216,47 +216,74 @@ class SpotifyStreamResolver(
     private fun findMatchingVideoId(trackId: String, track: NetTrack, isrc: String?): String? {
         trackToVideoIdCache[trackId]?.let { return it }
 
+        val rawTitle = track.title.trim()
+        val cleanedTitle = SpotifyTrackMatcher.normalizeTitle(rawTitle).ifBlank { rawTitle }
+        val fullArtist = track.artist?.trim()?.takeIf { it.isNotBlank() }
+        val primaryArtist = fullArtist
+            ?.substringBefore(',')
+            ?.substringBefore('&')
+            ?.trim()
+            ?.takeIf { it.isNotBlank() }
+
         val queries = buildList {
-            val artist = track.artist?.takeIf { it.isNotBlank() }
-            if (artist != null) add("${track.title} $artist") else add(track.title)
-            if (!isrc.isNullOrBlank()) add(isrc)
-        }
+            if (primaryArtist != null) add("$rawTitle $primaryArtist") else add(rawTitle)
+            if (cleanedTitle.lowercase() != rawTitle.lowercase()) {
+                if (primaryArtist != null) add("$cleanedTitle $primaryArtist") else add(cleanedTitle)
+            }
+            if (fullArtist != null && fullArtist != primaryArtist) {
+                add("$rawTitle $fullArtist")
+            }
+            if (!isrc.isNullOrBlank()) add(isrc.trim())
+        }.distinct()
+
+        var bestOverall: SpotifyTrackMatcher.ScoredCandidate? = null
 
         for (query in queries) {
             val songCandidates = runCatching {
                 innerTube.searchCandidates(query, videosOnly = false)
             }.getOrDefault(emptyList())
-            val bestSong = SpotifyTrackMatcher.selectBestMatch(
+            val bestSong = SpotifyTrackMatcher.selectBestMatchWithScore(
                 targetTitle = track.title,
                 targetArtist = track.artist,
                 targetAlbum = track.album,
                 targetDurationMs = track.durationMs,
                 candidates = songCandidates,
             )
-            if (bestSong != null) {
-                if (trackToVideoIdCache.size >= MAX_MATCH_CACHE_ENTRIES) trackToVideoIdCache.clear()
-                trackToVideoIdCache[trackId] = bestSong.videoId
-                return bestSong.videoId
+            if (bestSong != null && (bestOverall == null || bestSong.score > bestOverall.score)) {
+                bestOverall = bestSong
+            }
+            if (bestOverall != null && bestOverall.score >= SpotifyTrackMatcher.HIGH_CONFIDENCE_SCORE) {
+                cacheMatchedVideoId(trackId, bestOverall.candidate.videoId)
+                return bestOverall.candidate.videoId
             }
         }
 
-        // Last resort: search YT Music Videos
-        val fallbackQuery = listOfNotNull(track.title, track.artist).joinToString(" ")
-        val videoCandidates = runCatching {
-            innerTube.searchCandidates(fallbackQuery, videosOnly = true)
-        }.getOrDefault(emptyList())
-        val bestVideo = SpotifyTrackMatcher.selectBestMatch(
-            targetTitle = track.title,
-            targetArtist = track.artist,
-            targetAlbum = track.album,
-            targetDurationMs = track.durationMs,
-            candidates = videoCandidates,
-        )
-        if (bestVideo != null) {
-            trackToVideoIdCache[trackId] = bestVideo.videoId
-            return bestVideo.videoId
+        // Fallback to YT Music Videos only if Songs search didn't find a confident match
+        if (bestOverall == null || bestOverall.score < 60.0) {
+            val fallbackQuery = listOfNotNull(cleanedTitle, primaryArtist).joinToString(" ").trim()
+            val videoCandidates = runCatching {
+                innerTube.searchCandidates(fallbackQuery, videosOnly = true)
+            }.getOrDefault(emptyList())
+            val bestVideo = SpotifyTrackMatcher.selectBestMatchWithScore(
+                targetTitle = track.title,
+                targetArtist = track.artist,
+                targetAlbum = track.album,
+                targetDurationMs = track.durationMs,
+                candidates = videoCandidates,
+            )
+            if (bestVideo != null && (bestOverall == null || bestVideo.score > bestOverall.score)) {
+                bestOverall = bestVideo
+            }
         }
-        return null
+
+        val matchedId = bestOverall?.candidate?.videoId ?: return null
+        cacheMatchedVideoId(trackId, matchedId)
+        return matchedId
+    }
+
+    private fun cacheMatchedVideoId(trackId: String, videoId: String) {
+        if (trackToVideoIdCache.size >= MAX_MATCH_CACHE_ENTRIES) trackToVideoIdCache.clear()
+        trackToVideoIdCache[trackId] = videoId
     }
 
     private fun resolveOfficialVideoRef(

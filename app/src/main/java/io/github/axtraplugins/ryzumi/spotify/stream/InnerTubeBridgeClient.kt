@@ -195,13 +195,10 @@ class InnerTubeBridgeClient(
             put("params", PARAMS_VIDEOS)
         }
         val root = runCatching { post("search", WEB_REMIX, body) }.getOrNull() ?: return null
-        val expectedTokens = SpotifyTrackMatcher.normalize(expectedTitle)
+        val expectedTokens = SpotifyTrackMatcher.normalizeTitle(expectedTitle)
             .split(' ').filter { it.isNotBlank() }.toSet()
         if (expectedTokens.isEmpty()) return null
-        val expectedArtists = expectedArtist.orEmpty()
-            .split(",", "&", "feat.", "ft.")
-            .map { SpotifyTrackMatcher.normalize(it) }
-            .filter { it.length >= 2 }
+        val expectedArtists = SpotifyTrackMatcher.splitArtists(expectedArtist)
         if (expectedArtists.isEmpty()) return null
 
         val tabs = root.optJSONObject("contents")
@@ -405,7 +402,7 @@ class InnerTubeBridgeClient(
         }
     }
 
-    private fun parseSearchCandidates(
+    internal fun parseSearchCandidates(
         root: JSONObject,
         isOfficialSong: Boolean,
     ): List<SpotifyTrackMatcher.Candidate> {
@@ -431,31 +428,95 @@ class InnerTubeBridgeClient(
                         ?.optJSONObject("musicResponsiveListItemRenderer") ?: continue
                     val videoId = extractVideoId(renderer) ?: continue
                     val title = extractFlexColumnText(renderer, 0) ?: continue
-                    val subtitleText = extractFlexColumnText(renderer, 1).orEmpty()
-                    val parts = subtitleText.split("•").map { it.trim() }.filter { it.isNotEmpty() }
-                    val durationMs = parts.lastOrNull()?.let(::parseDurationMs) ?: 0L
-                    val nonDurationParts = if (durationMs > 0L && parts.size > 1) parts.dropLast(1) else parts
-                    val filteredParts = nonDurationParts.filterNot {
-                        it.equals("Song", ignoreCase = true) ||
-                            it.equals("Video", ignoreCase = true) ||
-                            it.endsWith("views", ignoreCase = true) ||
-                            it.endsWith("plays", ignoreCase = true)
+                    val subtitleMeta = extractSubtitleMetadata(renderer)
+                    val videoType = extractResponsiveVideoType(renderer)
+                    val candidateIsOfficialSong = when (videoType) {
+                        MUSIC_VIDEO_TYPE_ATV -> true
+                        MUSIC_VIDEO_TYPE_UGC -> false
+                        else -> isOfficialSong
                     }
-                    val artist = filteredParts.firstOrNull()
-                    val album = filteredParts.getOrNull(1)
 
                     out += SpotifyTrackMatcher.Candidate(
                         videoId = videoId,
                         title = title,
-                        artist = artist,
-                        album = album,
-                        durationMs = durationMs,
-                        isOfficialSong = isOfficialSong,
+                        artist = subtitleMeta.artist,
+                        album = subtitleMeta.album,
+                        durationMs = subtitleMeta.durationMs,
+                        isOfficialSong = candidateIsOfficialSong,
                     )
                 }
             }
         }
         return out
+    }
+
+    private data class SubtitleMetadata(
+        val artist: String?,
+        val album: String?,
+        val durationMs: Long,
+    )
+
+    private fun extractSubtitleMetadata(renderer: JSONObject): SubtitleMetadata {
+        val runs = renderer.optJSONArray("flexColumns")
+            ?.optJSONObject(1)
+            ?.optJSONObject("musicResponsiveListItemFlexColumnRenderer")
+            ?.optJSONObject("text")
+            ?.optJSONArray("runs")
+
+        val taggedArtists = mutableListOf<String>()
+        var taggedAlbum: String? = null
+        var durationMs = 0L
+
+        if (runs != null) {
+            for (i in 0 until runs.length()) {
+                val run = runs.optJSONObject(i) ?: continue
+                val text = run.optString("text").trim()
+                if (text.isEmpty() || text == "•" || text == "&" || text == ",") continue
+
+                val pageType = run.optJSONObject("navigationEndpoint")
+                    ?.optJSONObject("browseEndpoint")
+                    ?.optJSONObject("browseEndpointContextSupportedConfigs")
+                    ?.optJSONObject("browseEndpointContextMusicConfig")
+                    ?.optString("pageType")
+                    ?.takeIf { it.isNotBlank() }
+
+                when (pageType) {
+                    MUSIC_PAGE_TYPE_ARTIST -> taggedArtists += text
+                    MUSIC_PAGE_TYPE_ALBUM -> if (taggedAlbum == null) taggedAlbum = text
+                    else -> {
+                        val parsedDur = parseDurationMs(text)
+                        if (parsedDur > 0L) durationMs = parsedDur
+                    }
+                }
+            }
+        }
+
+        val subtitleText = extractFlexColumnText(renderer, 1).orEmpty()
+        val parts = subtitleText.split("•").map { it.trim() }.filter { it.isNotEmpty() }
+        if (durationMs == 0L) {
+            durationMs = parts.lastOrNull()?.let(::parseDurationMs) ?: 0L
+        }
+
+        val nonDurationParts = parts.filterNot { parseDurationMs(it) > 0L }
+        val filteredParts = nonDurationParts.filterNot(::isNonMetadataSubtitlePart)
+
+        val artist = taggedArtists.takeIf { it.isNotEmpty() }?.joinToString(", ")
+            ?: filteredParts.firstOrNull()
+        val album = taggedAlbum
+            ?: filteredParts.getOrNull(if (taggedArtists.isEmpty()) 1 else 0)
+                ?.takeUnless { it.equals(artist, ignoreCase = true) }
+
+        return SubtitleMetadata(
+            artist = artist,
+            album = album,
+            durationMs = durationMs,
+        )
+    }
+
+    private fun isNonMetadataSubtitlePart(part: String): Boolean {
+        val lower = part.trim().lowercase()
+        if (lower in SUBTITLE_MEDIA_LABELS) return true
+        return SUBTITLE_COUNT_REGEX.containsMatchIn(lower)
     }
 
     private fun extractVideoId(renderer: JSONObject): String? {
@@ -503,11 +564,24 @@ class InnerTubeBridgeClient(
         return sb.toString().trim().takeIf { it.isNotEmpty() }
     }
 
-    private fun parseDurationMs(raw: String): Long {
-        val parts = raw.trim().split(':').mapNotNull { it.toLongOrNull() }
+    internal fun parseDurationMs(raw: String): Long {
+        val trimmed = raw.trim()
+        if (!DURATION_REGEX.matches(trimmed)) return 0L
+        val parts = trimmed.split(':', '.').mapNotNull { it.toLongOrNull() }
         return when (parts.size) {
-            2 -> (parts[0] * 60L + parts[1]) * 1000L
-            3 -> (parts[0] * 3600L + parts[1] * 60L + parts[2]) * 1000L
+            2 -> {
+                val min = parts[0]
+                val sec = parts[1]
+                if (sec >= 60L) return 0L
+                (min * 60L + sec) * 1000L
+            }
+            3 -> {
+                val hr = parts[0]
+                val min = parts[1]
+                val sec = parts[2]
+                if (min >= 60L || sec >= 60L) return 0L
+                (hr * 3600L + min * 60L + sec) * 1000L
+            }
             else -> 0L
         }
     }
@@ -519,7 +593,35 @@ class InnerTubeBridgeClient(
         private const val UNCHECKED_PREFIX_BYTES = 1_000_000L
         private const val PARAMS_SONGS = "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D"
         private const val PARAMS_VIDEOS = "EgWKAQIQAWoKEAkQChAFEAMQBA%3D%3D"
+        private const val MUSIC_VIDEO_TYPE_ATV = "MUSIC_VIDEO_TYPE_ATV"
         private const val MUSIC_VIDEO_TYPE_OMV = "MUSIC_VIDEO_TYPE_OMV"
+        private const val MUSIC_VIDEO_TYPE_UGC = "MUSIC_VIDEO_TYPE_UGC"
+        private const val MUSIC_PAGE_TYPE_ARTIST = "MUSIC_PAGE_TYPE_ARTIST"
+        private const val MUSIC_PAGE_TYPE_ALBUM = "MUSIC_PAGE_TYPE_ALBUM"
+        private val SUBTITLE_MEDIA_LABELS = setOf(
+            "song",
+            "video",
+            "lagu",
+            "musik",
+            "episode",
+            "podcast",
+            "canción",
+            "cancion",
+            "titel",
+            "chanson",
+            "brano",
+            "música",
+            "musica",
+            "曲",
+            "動画",
+            "노래",
+            "동영상",
+        )
+        private val SUBTITLE_COUNT_REGEX = Regex(
+            """\b(?:views?|plays?|ditonton|diputar|reproducciones|vues|aufrufe|visualizações|visualizacoes)\b""",
+            RegexOption.IGNORE_CASE,
+        )
+        private val DURATION_REGEX = Regex("""^\d{1,2}[:.]\d{2}(?:[:.]\d{2})?$""")
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
         val WEB_REMIX = ClientProfile(
