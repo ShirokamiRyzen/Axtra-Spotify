@@ -266,7 +266,8 @@ class SpotifyNetworkSource(
         val artistJson = api.getArtist(cleanId)
         val topTracksJson = runCatching { api.getArtistTopTracks(cleanId) }.getOrNull()
         val albumsJson = runCatching { api.getArtistAlbums(cleanId) }.getOrNull()
-        val artist = SpotifyParsers.parseArtist(artistJson, topTracksJson, albumsJson)
+        val relatedJson = runCatching { api.getArtistRelatedArtists(cleanId) }.getOrNull()
+        val artist = SpotifyParsers.parseArtist(artistJson, topTracksJson, albumsJson, relatedJson)
         artist.songs.forEach(::cacheTrack)
         artist
     }
@@ -362,6 +363,29 @@ class SpotifyNetworkSource(
         val trackId = requireTrackId(uri)
         val extras = runCatching { loadTrackExtras(trackId) }.getOrNull() ?: return@withContext null
         streamResolver.resolveVideo(trackId = trackId, track = extras.track, maxHeight = maxHeight)
+    }
+
+    override suspend fun find(song: NetTrack): List<NetTrack>? = withContext(Dispatchers.IO) {
+        val isrc = SpotifyParsers.normalizeIsrc(song.isrc) ?: return@withContext null
+        val hits = runCatching {
+            search("isrc:$isrc", NetKind.SONGS)
+                .filterIsInstance<NetResult.Song>()
+                .map { it.track }
+        }.getOrDefault(emptyList())
+        if (hits.isEmpty()) return@withContext null
+
+        val ordered = hits.sortedWith(
+            compareByDescending<NetTrack> { it.isrc.equals(isrc, ignoreCase = true) }
+                .thenBy {
+                    if (song.durationMs > 0L && it.durationMs > 0L) {
+                        kotlin.math.abs(it.durationMs - song.durationMs)
+                    } else {
+                        Long.MAX_VALUE
+                    }
+                },
+        )
+        ordered.forEach(::cacheTrack)
+        ordered
     }
 
     override suspend fun feed(): List<NetTrack> = withContext(Dispatchers.IO) {
@@ -548,7 +572,7 @@ class SpotifyNetworkSource(
 
     private fun cacheTrack(track: NetTrack) {
         val id = SpotifyParsers.extractTrackIdFromUri(track.uri) ?: return
-        trackCache.putIfAbsent(id, SpotifyParsers.TrackExtras(track = track))
+        trackCache.putIfAbsent(id, SpotifyParsers.TrackExtras(track = track, isrc = track.isrc))
     }
 
     private fun requireTrackId(uri: String): String {

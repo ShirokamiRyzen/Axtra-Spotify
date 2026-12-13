@@ -30,6 +30,7 @@
             <meta-data android:name="frb.axtra.network.id" android:value="spotify" />
             <meta-data android:name="frb.axtra.network.scheme" android:value="spotify" />
             <meta-data android:name="frb.axtra.network.kinds" android:value="SONGS,ARTISTS,ALBUMS,PLAYLISTS" />
+            <meta-data android:name="frb.axtra.network.audio" android:value="full" />
             <meta-data android:name="frb.axtra.network.artwork" android:value="https://i.scdn.co/image/{id}" />
             <meta-data android:name="frb.axtra.network.web.song" android:value="https://open.spotify.com/track/{id}" />
             <meta-data android:name="frb.axtra.network.web.album" android:value="https://open.spotify.com/album/{id}" />

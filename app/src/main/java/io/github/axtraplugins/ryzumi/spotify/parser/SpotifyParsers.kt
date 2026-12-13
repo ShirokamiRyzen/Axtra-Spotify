@@ -140,7 +140,7 @@ object SpotifyParsers {
         val thumbnail = pickBestImage(albumObj?.optJSONArray("images"))
         val durationMs = obj.optLong("duration_ms", 0L).coerceAtLeast(0L)
         val explicit = obj.optBoolean("explicit", false)
-        val isrc = obj.optJSONObject("external_ids")?.optString("isrc")?.takeIf { it.isNotBlank() }
+        val isrc = normalizeIsrc(obj.optJSONObject("external_ids")?.optString("isrc"))
         val previewUrl = obj.optString("preview_url").takeIf { it.startsWith("https://") }
 
         val netTrack = NetTrack(
@@ -154,6 +154,7 @@ object SpotifyParsers {
             albumId = albumId,
             year = year,
             explicit = explicit,
+            isrc = isrc,
         )
         return TrackExtras(track = netTrack, isrc = isrc, previewUrl = previewUrl)
     }
@@ -260,6 +261,7 @@ object SpotifyParsers {
         artistJson: JSONObject,
         topTracksJson: JSONObject?,
         albumsJson: JSONObject?,
+        relatedArtistsJson: JSONObject? = null,
     ): NetArtist {
         val id = artistJson.optString("id")
         val name = artistJson.optString("name").ifBlank { id }
@@ -275,6 +277,30 @@ object SpotifyParsers {
             }
         }.distinctBy { it.id }
 
+        val related = buildList {
+            val items = relatedArtistsJson?.optJSONArray("artists")
+            if (items != null) {
+                for (i in 0 until items.length()) {
+                    val obj = items.optJSONObject(i) ?: continue
+                    val relId = obj.optString("id").takeIf { it.isNotBlank() } ?: continue
+                    if (relId == id) continue
+                    val relName = obj.optString("name").takeIf { it.isNotBlank() } ?: continue
+                    val followers = obj.optJSONObject("followers")?.optLong("total", -1L) ?: -1L
+                    val genres = obj.optJSONArray("genres")
+                    val caption = buildArtistCaption(followers, genres)
+                    val relThumb = pickBestImage(obj.optJSONArray("images"))
+                    add(
+                        NetResult.Artist(
+                            id = relId,
+                            name = relName,
+                            caption = caption,
+                            thumbnail = relThumb,
+                        ),
+                    )
+                }
+            }
+        }.distinctBy { it.id }.take(MAX_RELATED_ARTISTS)
+
         return NetArtist(
             id = id,
             name = name,
@@ -282,6 +308,7 @@ object SpotifyParsers {
             songs = songs,
             allSongs = null,
             albums = albums,
+            related = related,
         )
     }
 
@@ -360,7 +387,7 @@ object SpotifyParsers {
     fun parsePathfinderTrack(root: JSONObject): TrackExtras? {
         val trackUnion = root.optJSONObject("data")?.optJSONObject("trackUnion") ?: return null
         val track = parsePathfinderTrackData(trackUnion) ?: return null
-        return TrackExtras(track = track)
+        return TrackExtras(track = track, isrc = track.isrc)
     }
 
     fun parsePathfinderAlbum(root: JSONObject, extraTrackObjects: List<JSONObject> = emptyList()): NetList {
@@ -458,7 +485,10 @@ object SpotifyParsers {
         val artistUnion = root.optJSONObject("data")?.optJSONObject("artistUnion")
             ?: return NetArtist(id = fallbackId, name = fallbackId, thumbnail = null, songs = emptyList(), allSongs = null, albums = emptyList())
         val id = extractSpotifyId(artistUnion) ?: fallbackId
-        val name = artistUnion.optJSONObject("profile")?.optString("name")?.takeIf { it.isNotBlank() } ?: id
+        val profile = artistUnion.optJSONObject("profile")
+        val name = profile?.optString("name")?.takeIf { it.isNotBlank() } ?: id
+        val description = stripHtmlToPlainText(profile?.optJSONObject("biography")?.optString("text"))
+            ?.take(MAX_ARTIST_DESCRIPTION_CHARS)
         val thumb = extractPathfinderImage(artistUnion)
         val discog = artistUnion.optJSONObject("discography")
 
@@ -489,6 +519,31 @@ object SpotifyParsers {
             }
         }.distinctBy { it.id }
 
+        val related = buildList {
+            val relatedItems = artistUnion.optJSONObject("relatedContent")
+                ?.optJSONObject("relatedArtists")
+                ?.optJSONArray("items")
+            if (relatedItems != null) {
+                for (i in 0 until relatedItems.length()) {
+                    val item = relatedItems.optJSONObject(i) ?: continue
+                    val relId = extractSpotifyId(item) ?: continue
+                    if (relId == id) continue
+                    val relName = item.optJSONObject("profile")?.optString("name")?.takeIf { it.isNotBlank() }
+                        ?: item.optString("name").takeIf { it.isNotBlank() }
+                        ?: continue
+                    val relThumb = extractPathfinderImage(item)
+                    add(
+                        NetResult.Artist(
+                            id = relId,
+                            name = relName,
+                            caption = null,
+                            thumbnail = relThumb,
+                        ),
+                    )
+                }
+            }
+        }.distinctBy { it.id }.take(MAX_RELATED_ARTISTS)
+
         return NetArtist(
             id = id,
             name = name,
@@ -496,6 +551,8 @@ object SpotifyParsers {
             songs = songs,
             allSongs = null,
             albums = albums,
+            description = description,
+            related = related,
         )
     }
 
@@ -535,6 +592,10 @@ object SpotifyParsers {
             ?: 0L
         val ratingLabel = data.optJSONObject("contentRating")?.optString("label").orEmpty()
         val explicit = ratingLabel.equals("EXPLICIT", ignoreCase = true)
+        val isrc = normalizeIsrc(
+            data.optJSONObject("externalIds")?.optString("isrc")
+                ?: data.optString("isrc"),
+        )
 
         return NetTrack(
             uri = buildTrackUri(id, cover),
@@ -547,6 +608,7 @@ object SpotifyParsers {
             albumId = albumId,
             year = year,
             explicit = explicit,
+            isrc = isrc,
         )
     }
 
@@ -819,6 +881,49 @@ object SpotifyParsers {
             if (firstGenre != null) parts += firstGenre
         }
         return parts.joinToString(" • ").ifBlank { null }
+    }
+
+    private const val MAX_ARTIST_DESCRIPTION_CHARS = 2_000
+    private const val MAX_RELATED_ARTISTS = 30
+    private val ISRC_REGEX = Regex("^[A-Z]{2}[A-Z0-9]{3}[0-9]{7}$")
+    private val HTML_TAG_REGEX = Regex("<[^>]+>")
+    private val MULTI_SPACE_REGEX = Regex("[ \\t\\x0B\\f\\r]+")
+    private val MULTI_NEWLINE_REGEX = Regex("\\n{3,}")
+
+    /**
+     * Normalizes an ISRC string (strips hyphens/spaces, uppercases) and validates the standard
+     * 12-character `CCXXXYYNNNNN` shape required by Axtra SDK 0.3.0.
+     */
+    fun normalizeIsrc(raw: String?): String? {
+        val cleaned = raw?.replace("-", "")?.replace(" ", "")?.trim()?.uppercase()
+            ?.takeIf { it.isNotEmpty() } ?: return null
+        return cleaned.takeIf { ISRC_REGEX.matches(it) }
+    }
+
+    /**
+     * Converts Spotify artist biography HTML (which may contain `<a href="spotify:...">` tags
+     * and HTML entities) into clean plain text suitable for `NetArtist.description`.
+     */
+    fun stripHtmlToPlainText(raw: String?): String? {
+        if (raw.isNullOrBlank()) return null
+        val noTags = raw
+            .replace(Regex("<br\\s*/?>", RegexOption.IGNORE_CASE), "\n")
+            .replace(Regex("</p\\s*>", RegexOption.IGNORE_CASE), "\n\n")
+            .replace(HTML_TAG_REGEX, "")
+        val decoded = noTags
+            .replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&apos;", "'")
+            .replace("&nbsp;", " ")
+        return decoded
+            .replace(MULTI_SPACE_REGEX, " ")
+            .replace(Regex(" *\\n *"), "\n")
+            .replace(MULTI_NEWLINE_REGEX, "\n\n")
+            .trim()
+            .takeIf { it.isNotEmpty() }
     }
 
     private fun formatFollowers(count: Long): String = when {

@@ -1,6 +1,6 @@
 # Axtra Spotify Plugin
 
-Spotify network source plugin for **Axtra MP**, built on [`axtra-network`](https://github.com/fahrez182/axtra-network) (SDK `0.2.0`).
+Spotify network source plugin for **Axtra MP**, built on [`axtra-network`](https://github.com/fahrez182/axtra-network) (SDK `0.3.0`).
 
 ## Features
 

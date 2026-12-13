@@ -2,6 +2,7 @@ package io.github.axtraplugins.ryzumi.spotify.stream
 
 import frb.axtra.network.NetStream
 import frb.axtra.network.NetTrack
+import frb.axtra.network.NetUnavailable
 import frb.axtra.network.NetVideo
 import io.github.axtraplugins.ryzumi.spotify.config.AudioQuality
 import io.github.axtraplugins.ryzumi.spotify.config.SpotifyConfig
@@ -102,7 +103,10 @@ class SpotifyStreamResolver(
         if (config.allowPreviewFallback && !previewUrl.isNullOrBlank()) {
             return buildPreviewStream(previewUrl, cachePolicy)
         }
-        throw IOException("No matching playable stream found for Spotify track '${track.title}' ($trackId)")
+        throw NetUnavailable(
+            NetUnavailable.Reason.OTHER,
+            "No matching playable stream found for Spotify track '${track.title}' ($trackId)",
+        )
     }
 
     fun resolveVideo(
@@ -351,9 +355,11 @@ class SpotifyStreamResolver(
         val nonBlocked = orderedClients.filterNot { isTemporarilyBlocked(videoId, it.key) }
         val clientsToTry = nonBlocked.ifEmpty { orderedClients }
         val errors = mutableListOf<String>()
+        var inferredReason: NetUnavailable.Reason? = null
 
         for (profile in clientsToTry) {
             if (System.currentTimeMillis() - startedAt > MAX_RESOLVE_BUDGET_MS) {
+                if (inferredReason == null) inferredReason = NetUnavailable.Reason.BUSY
                 errors += "timeout budget reached before ${profile.key}"
                 break
             }
@@ -362,6 +368,9 @@ class SpotifyStreamResolver(
                 innerTube.player(videoId = videoId, profile = profile)
             } catch (e: IOException) {
                 if (e.message?.contains("HTTP 400") == true) innerTube.resetVisitorData()
+                if (e.message?.contains("HTTP 429") == true || e.message?.contains("HTTP 503") == true) {
+                    inferredReason = pickHigherPriorityReason(inferredReason, NetUnavailable.Reason.BUSY)
+                }
                 markClientFailed(videoId, profile.key)
                 errors += "${profile.key}: ${e.message}"
                 continue
@@ -371,6 +380,7 @@ class SpotifyStreamResolver(
             val status = playability?.optString("status").orEmpty()
             if (status != "OK") {
                 val reason = playability?.optString("reason").orEmpty().ifBlank { status.ifBlank { "unplayable" } }
+                inferredReason = pickHigherPriorityReason(inferredReason, classifyPlayabilityFailure(status, reason))
                 markClientFailed(videoId, profile.key)
                 errors += "${profile.key}: $reason"
                 continue
@@ -443,7 +453,10 @@ class SpotifyStreamResolver(
             errors += "${profile.key}: stream probe rejected"
         }
 
-        throw IOException("Unable to resolve playable audio stream for $videoId (${errors.joinToString("; ")})")
+        throw NetUnavailable(
+            inferredReason ?: NetUnavailable.Reason.OTHER,
+            "Unable to resolve playable audio stream for $videoId (${errors.joinToString("; ")})",
+        )
     }
 
     private fun probeHeaders(
@@ -471,6 +484,7 @@ class SpotifyStreamResolver(
             headers = emptyMap(),
             format = NetStream.Format.FILE,
             cache = cachePolicy,
+            preview = true,
         )
 
     private fun buildClientOrder(preference: StreamClientPreference): List<InnerTubeBridgeClient.ClientProfile> {
@@ -641,6 +655,35 @@ class SpotifyStreamResolver(
         private const val EXPIRY_SAFETY_SEC = 60L
         private const val DEFAULT_EXPIRE_SEC = 300L
         private const val FAILED_CLIENT_BACKOFF_MS = 10 * 60 * 1000L
+
+        internal fun classifyPlayabilityFailure(status: String, reason: String): NetUnavailable.Reason {
+            val s = status.uppercase()
+            val r = reason.lowercase()
+            return when {
+                r.contains("country") || r.contains("region") || r.contains("not available in your") ->
+                    NetUnavailable.Reason.REGION
+                r.contains("removed") || r.contains("deleted") || r.contains("private") ||
+                    r.contains("no longer available") || r.contains("unavailable") && s == "ERROR" ->
+                    NetUnavailable.Reason.REMOVED
+                s == "LOGIN_REQUIRED" || s == "AGE_CHECK_REQUIRED" || s == "CONTENT_CHECK_REQUIRED" ||
+                    r.contains("sign in") || r.contains("age") ->
+                    NetUnavailable.Reason.SIGN_IN
+                r.contains("premium") || r.contains("member") || r.contains("subscription") ->
+                    NetUnavailable.Reason.PLAN
+                r.contains("too many") || r.contains("try again") || r.contains("temporarily") ->
+                    NetUnavailable.Reason.BUSY
+                else -> NetUnavailable.Reason.OTHER
+            }
+        }
+
+        private fun pickHigherPriorityReason(
+            current: NetUnavailable.Reason?,
+            candidate: NetUnavailable.Reason,
+        ): NetUnavailable.Reason {
+            if (current == null || current == NetUnavailable.Reason.OTHER) return candidate
+            if (candidate == NetUnavailable.Reason.OTHER) return current
+            return current
+        }
 
         private fun extractLoudnessLufs(playerResponse: JSONObject): Float? {
             val audioConfig = playerResponse.optJSONObject("playerConfig")

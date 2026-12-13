@@ -110,6 +110,10 @@ class SpotifyApiClient(
     }
 
     @Throws(IOException::class)
+    fun getArtistRelatedArtists(artistId: String): JSONObject =
+        getApiJson("$API_BASE/artists/$artistId/related-artists")
+
+    @Throws(IOException::class)
     fun getPlaylist(playlistId: String): JSONObject {
         val url = "$API_BASE/playlists/$playlistId".toHttpUrl().newBuilder()
             .addQueryParameter("market", marketCode())
