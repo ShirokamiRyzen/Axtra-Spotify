@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+
+    <application
+        android:allowBackup="false"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name">
+
+        <activity
+            android:name=".SettingsActivity"
+            android:exported="true"
+            android:label="@string/app_name"
+            android:theme="@android:style/Theme.DeviceDefault">
+            <intent-filter>
+                <action android:name="frb.axtra.network.action.SETTINGS" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+
+        <provider
+            android:name=".SpotifySourceProvider"
+            android:authorities="${applicationId}.source"
+            android:exported="true"
+            android:label="@string/source_label">
+            <intent-filter>
+                <action android:name="frb.axtra.network.action.SOURCE" />
+            </intent-filter>
+            <meta-data android:name="frb.axtra.network.id" android:value="spotify" />
+            <meta-data android:name="frb.axtra.network.scheme" android:value="spotify" />
+            <meta-data android:name="frb.axtra.network.kinds" android:value="SONGS,ARTISTS,ALBUMS,PLAYLISTS" />
+            <meta-data android:name="frb.axtra.network.artwork" android:value="https://i.scdn.co/image/{id}" />
+            <meta-data android:name="frb.axtra.network.web.song" android:value="https://open.spotify.com/track/{id}" />
+            <meta-data android:name="frb.axtra.network.web.album" android:value="https://open.spotify.com/album/{id}" />
+            <meta-data android:name="frb.axtra.network.web.artist" android:value="https://open.spotify.com/artist/{id}" />
+            <meta-data android:name="frb.axtra.network.web.playlist" android:value="https://open.spotify.com/playlist/{id}" />
+        </provider>
+    </application>
+</manifest>

@@ -1,0 +1,17 @@
+[versions]
+agp = "9.5.2"
+axtra-network = "0.2.0"
+coroutines = "1.11.0"
+okhttp = "4.12.0"
+junit = "4.13.2"
+org-json = "20240303"
+
+[libraries]
+axtra-network = { group = "com.github.fahrez182", name = "axtra-network", version.ref = "axtra-network" }
+kotlinx-coroutines-android = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-android", version.ref = "coroutines" }
+okhttp = { group = "com.squareup.okhttp3", name = "okhttp", version.ref = "okhttp" }
+junit = { group = "junit", name = "junit", version.ref = "junit" }
+org-json = { group = "org.json", name = "json", version.ref = "org-json" }
+
+[plugins]
+android-application = { id = "com.android.application", version.ref = "agp" }

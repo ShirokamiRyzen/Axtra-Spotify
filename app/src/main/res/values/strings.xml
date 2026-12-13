@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Spotify for Axtra</string>
+    <string name="source_label">Spotify</string>
+
+    <string name="host_section">Axtra MP Host</string>
+    <string name="host_ready">Axtra MP is installed and ready. Enable this plugin in Music folder → Network.</string>
+    <string name="host_missing">Axtra MP is not installed on this device.</string>
+    <string name="host_too_old">Update Axtra MP to use this plugin.</string>
+    <string name="open_host">Open Axtra MP</string>
+
+    <string name="playback_section">Playback &amp; Stream Bridge</string>
+    <string name="quality_label">Audio quality</string>
+    <string name="quality_auto">Auto (Highest)</string>
+    <string name="quality_high">High (Opus / AAC)</string>
+    <string name="quality_low">Low (Data saver)</string>
+
+    <string name="client_label">Preferred InnerTube stream client</string>
+    <string name="client_auto">Auto (visionOS → VR → iOS)</string>
+    <string name="client_visionos">visionOS</string>
+    <string name="client_android_vr">Android VR</string>
+    <string name="client_ios">iOS</string>
+    <string name="offline_cache_label">Allow offline cache in Axtra MP (Keep)</string>
+    <string name="spotify_lyrics_label">Prefer Spotify synced lyrics when logged in (falls back to LRCLIB)</string>
+    <string name="preview_fallback_label">Fallback to 30s Spotify preview if full stream match fails</string>
+
+    <string name="account_section">Spotify Cookie (Optional)</string>
+    <string name="cookie_hint">Paste sp_dc value or full open.spotify.com Cookie header (unlocks Liked Songs, Feed &amp; Spotify synced lyrics)</string>
+    <string name="save">Save</string>
+    <string name="clear">Clear</string>
+    <string name="cookie_saved">Cookie saved</string>
+    <string name="cookie_saved_incomplete">Cookie saved, but sp_dc was not found (paste sp_dc=... or raw sp_dc token)</string>
+    <string name="cookie_cleared">Cookie cleared</string>
+
+    <string name="credentials_section">Official API Fallback (Optional)</string>
+    <string name="client_id_hint">Spotify Developer Client ID (optional)</string>
+    <string name="client_secret_hint">Spotify Developer Client Secret (optional)</string>
+    <string name="credentials_saved">API credentials saved</string>
+    <string name="credentials_cleared">API credentials cleared</string>
+
+    <string name="library_section">Axtra Library Sync</string>
+    <string name="library_checking">Checking Axtra Library permission…</string>
+    <string name="library_unavailable">Axtra MP 0.2.0+ Library API is not available on this device.</string>
+    <string name="library_access_none">Library access: None (enable Read &amp; change in Axtra MP → Network → Spotify to import playlists).</string>
+    <string name="library_access_read">Library access: Read only (enable Read &amp; change in Axtra MP to import playlists).</string>
+    <string name="library_access_edit">Library access: Read &amp; change (ready to import/sync playlists).</string>
+    <string name="import_liked">Import Liked</string>
+    <string name="import_feed">Import Mix</string>
+    <string name="import_link_hint">Paste Spotify playlist, album, or track link…</string>
+    <string name="import_link_btn">Import Playlist / Album</string>
+
+    <string name="diagnostics_section">Diagnostics</string>
+    <string name="run_test">Run Full Diagnostics</string>
+    <string name="test_running">Testing Spotify auth, search, stream bridge, lyrics, feed &amp; library…</string>
+    <string name="test_idle">Tap to verify Spotify Auth, Search, Audio Stream, Synced Lyrics, Feed, and Axtra Library.</string>
+</resources>

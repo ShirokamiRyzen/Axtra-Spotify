@@ -1,0 +1,638 @@
+package io.github.axtraplugins.ryzumi.spotify.stream
+
+import frb.axtra.network.NetStream
+import frb.axtra.network.NetTrack
+import frb.axtra.network.NetVideo
+import io.github.axtraplugins.ryzumi.spotify.config.AudioQuality
+import io.github.axtraplugins.ryzumi.spotify.config.SpotifyConfig
+import io.github.axtraplugins.ryzumi.spotify.config.StreamClientPreference
+import io.github.axtraplugins.ryzumi.spotify.parser.SpotifyTrackMatcher
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import org.json.JSONObject
+import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
+
+/**
+ * Resolves playable, plain-HTTP range-readable audio streams (`NetStream`) and music videos
+ * (`NetVideo`) for Spotify tracks by matching them to YouTube Music InnerTube and verifying
+ * direct HTTP range access (mirroring `Axtra-YT_Music`'s multi-client fallback strategy).
+ */
+class SpotifyStreamResolver(
+    private val innerTube: InnerTubeBridgeClient,
+    private val config: SpotifyConfig,
+) {
+    private data class CachedStream(
+        val stream: NetStream,
+        val expiresAtMs: Long,
+    )
+
+    internal data class AudioFormatCandidate(
+        val itag: Int,
+        val url: String,
+        val mimeType: String,
+        val bitrate: Int,
+        val contentLength: Long,
+        val approxDurationMs: Long?,
+    )
+
+    internal data class VideoFormatCandidate(
+        val itag: Int,
+        val url: String,
+        val mimeType: String,
+        val fullMimeType: String,
+        val height: Int,
+        val bitrate: Int,
+        val contentLength: Long,
+    )
+
+    private data class CachedVideo(
+        val video: NetVideo,
+        val expiresAtMs: Long,
+    )
+
+    private data class CachedOmv(
+        val ref: InnerTubeBridgeClient.OfficialVideoRef?,
+    )
+
+    private val trackToVideoIdCache = ConcurrentHashMap<String, String>()
+    private val omvCache = ConcurrentHashMap<String, CachedOmv>()
+    private val streamCache = ConcurrentHashMap<String, CachedStream>()
+    private val videoCache = ConcurrentHashMap<String, CachedVideo>()
+    private val failedClientsUntil = ConcurrentHashMap<String, Long>()
+
+    @Volatile
+    private var lastSuccessfulClientKey: String? = null
+
+    fun clearCache() {
+        trackToVideoIdCache.clear()
+        omvCache.clear()
+        streamCache.clear()
+        videoCache.clear()
+        failedClientsUntil.clear()
+        lastSuccessfulClientKey = null
+        innerTube.clearSession()
+    }
+
+    @Throws(IOException::class)
+    fun resolveAudio(
+        trackId: String,
+        track: NetTrack,
+        isrc: String? = null,
+        previewUrl: String? = null,
+    ): NetStream {
+        val quality = config.audioQuality
+        val cachePolicy = currentCachePolicy()
+        val cacheKey = "$trackId:${quality.name}:${cachePolicy.name}"
+        getCached(cacheKey)?.let { return it }
+
+        val videoId = findMatchingVideoId(trackId, track, isrc)
+        if (videoId != null) {
+            try {
+                val stream = resolveAudioForVideoId(videoId, quality, cachePolicy)
+                putCached(cacheKey, stream, stream.expiresInSec)
+                return stream
+            } catch (e: IOException) {
+                if (config.allowPreviewFallback && !previewUrl.isNullOrBlank()) {
+                    return buildPreviewStream(previewUrl, cachePolicy)
+                }
+                throw e
+            }
+        }
+
+        if (config.allowPreviewFallback && !previewUrl.isNullOrBlank()) {
+            return buildPreviewStream(previewUrl, cachePolicy)
+        }
+        throw IOException("No matching playable stream found for Spotify track '${track.title}' ($trackId)")
+    }
+
+    fun resolveVideo(
+        trackId: String,
+        track: NetTrack,
+        maxHeight: Int,
+    ): NetVideo? {
+        val cap = if (maxHeight > 0) maxHeight else 720
+        val cacheKey = "$trackId:$cap:${currentCachePolicy().name}"
+        getCachedVideo(cacheKey)?.let { return it }
+
+        val omv = resolveOfficialVideoRef(trackId, track) ?: return null
+        innerTube.ensureVisitorData()
+
+        val startedAt = System.currentTimeMillis()
+        val orderedClients = buildClientOrder(config.streamClient)
+
+        for (profile in orderedClients) {
+            if (System.currentTimeMillis() - startedAt > MAX_VIDEO_RESOLVE_BUDGET_MS) break
+            val response = try {
+                innerTube.player(videoId = omv.videoId, profile = profile)
+            } catch (e: IOException) {
+                if (e.message?.contains("HTTP 400") == true) {
+                    innerTube.resetVisitorData()
+                    innerTube.ensureVisitorData()
+                }
+                continue
+            }
+
+            val status = response.optJSONObject("playabilityStatus")?.optString("status").orEmpty()
+            if (status != "OK") continue
+
+            val details = response.optJSONObject("videoDetails")
+            val title = details?.optString("title")?.takeIf { it.isNotBlank() } ?: omv.title
+            val durationMs = details?.optString("lengthSeconds")
+                ?.toLongOrNull()
+                ?.takeIf { it > 0 }
+                ?.times(1000L)
+                ?: omv.durationMs.takeIf { it > 0L }
+                ?: track.durationMs
+
+            val streamingData = response.optJSONObject("streamingData") ?: continue
+            val apiExpireSec = streamingData.optString("expiresInSeconds").toLongOrNull()
+                ?: streamingData.optLong("expiresInSeconds", -1L).takeIf { it > 0 }
+
+            val candidates = extractVideoCandidates(streamingData, cap)
+            for (candidate in candidates.take(MAX_FORMATS_TO_PROBE)) {
+                if (System.currentTimeMillis() - startedAt > MAX_VIDEO_RESOLVE_BUDGET_MS) break
+                val acceptedHeaders = probeHeaders(candidate.url, candidate.contentLength, profile) ?: continue
+                val expiresInSec = resolveExpireSeconds(apiExpireSec, candidate.url)
+                val stream = NetStream(
+                    uri = candidate.url,
+                    mimeType = candidate.mimeType,
+                    bitrate = candidate.bitrate,
+                    contentLength = candidate.contentLength,
+                    expiresInSec = expiresInSec,
+                    headers = acceptedHeaders,
+                    format = NetStream.Format.FILE,
+                    cache = currentCachePolicy(),
+                )
+                val netVideo = NetVideo(
+                    stream = stream,
+                    title = title,
+                    durationMs = durationMs,
+                    thumbnail = omv.thumbnail ?: track.thumbnail,
+                    height = candidate.height,
+                )
+                lastSuccessfulClientKey = profile.key
+                putCachedVideo(cacheKey, netVideo, expiresInSec)
+                return netVideo
+            }
+
+            // Fallback to HLS manifest when direct adaptive video formats are rejected
+            val hlsUrl = streamingData.optString("hlsManifestUrl").takeIf { it.startsWith("https://") }
+            if (hlsUrl != null && System.currentTimeMillis() - startedAt <= MAX_VIDEO_RESOLVE_BUDGET_MS) {
+                val hlsHeaders: Map<String, String>? = when {
+                    innerTube.probeHlsManifest(hlsUrl) -> emptyMap()
+                    else -> {
+                        val uaHeaders = mapOf("User-Agent" to profile.userAgent)
+                        if (innerTube.probeHlsManifest(hlsUrl, uaHeaders)) uaHeaders else null
+                    }
+                }
+                if (hlsHeaders != null) {
+                    val expiresInSec = resolveExpireSeconds(apiExpireSec, hlsUrl)
+                    val stream = NetStream(
+                        uri = hlsUrl,
+                        mimeType = "application/vnd.apple.mpegurl",
+                        bitrate = 0,
+                        contentLength = -1L,
+                        expiresInSec = expiresInSec,
+                        headers = hlsHeaders,
+                        format = NetStream.Format.HLS,
+                        cache = currentCachePolicy(),
+                    )
+                    val netVideo = NetVideo(
+                        stream = stream,
+                        title = title,
+                        durationMs = durationMs,
+                        thumbnail = omv.thumbnail ?: track.thumbnail,
+                        height = cap,
+                    )
+                    lastSuccessfulClientKey = profile.key
+                    putCachedVideo(cacheKey, netVideo, expiresInSec)
+                    return netVideo
+                }
+            }
+        }
+        return null
+    }
+
+    private fun findMatchingVideoId(trackId: String, track: NetTrack, isrc: String?): String? {
+        trackToVideoIdCache[trackId]?.let { return it }
+
+        val queries = buildList {
+            val artist = track.artist?.takeIf { it.isNotBlank() }
+            if (artist != null) add("${track.title} $artist") else add(track.title)
+            if (!isrc.isNullOrBlank()) add(isrc)
+        }
+
+        for (query in queries) {
+            val songCandidates = runCatching {
+                innerTube.searchCandidates(query, videosOnly = false)
+            }.getOrDefault(emptyList())
+            val bestSong = SpotifyTrackMatcher.selectBestMatch(
+                targetTitle = track.title,
+                targetArtist = track.artist,
+                targetAlbum = track.album,
+                targetDurationMs = track.durationMs,
+                candidates = songCandidates,
+            )
+            if (bestSong != null) {
+                if (trackToVideoIdCache.size >= MAX_MATCH_CACHE_ENTRIES) trackToVideoIdCache.clear()
+                trackToVideoIdCache[trackId] = bestSong.videoId
+                return bestSong.videoId
+            }
+        }
+
+        // Last resort: search YT Music Videos
+        val fallbackQuery = listOfNotNull(track.title, track.artist).joinToString(" ")
+        val videoCandidates = runCatching {
+            innerTube.searchCandidates(fallbackQuery, videosOnly = true)
+        }.getOrDefault(emptyList())
+        val bestVideo = SpotifyTrackMatcher.selectBestMatch(
+            targetTitle = track.title,
+            targetArtist = track.artist,
+            targetAlbum = track.album,
+            targetDurationMs = track.durationMs,
+            candidates = videoCandidates,
+        )
+        if (bestVideo != null) {
+            trackToVideoIdCache[trackId] = bestVideo.videoId
+            return bestVideo.videoId
+        }
+        return null
+    }
+
+    private fun resolveOfficialVideoRef(
+        trackId: String,
+        track: NetTrack,
+    ): InnerTubeBridgeClient.OfficialVideoRef? {
+        omvCache[trackId]?.let { return it.ref }
+
+        // 1. Best & most accurate: ask YT Music's `next` endpoint for the official OMV counterpart
+        //    linked to the matched song videoId (exact same mechanism as Axtra-YT_Music).
+        val matchedSongVideoId = findMatchingVideoId(trackId, track, isrc = null)
+        var resolved: InnerTubeBridgeClient.OfficialVideoRef? = null
+        if (matchedSongVideoId != null) {
+            resolved = runCatching {
+                val nextResp = innerTube.next(matchedSongVideoId)
+                innerTube.parseOfficialMusicVideoFromNext(nextResp, matchedSongVideoId)
+            }.getOrNull()
+        }
+
+        // 2. Strict fallback: search YT Music Videos requiring `MUSIC_VIDEO_TYPE_OMV` + exact title & artist
+        if (resolved == null) {
+            resolved = innerTube.searchOfficialMusicVideo(
+                expectedTitle = track.title,
+                expectedArtist = track.artist,
+            )
+        }
+
+        if (omvCache.size >= MAX_MATCH_CACHE_ENTRIES) omvCache.clear()
+        omvCache[trackId] = CachedOmv(resolved)
+        return resolved
+    }
+
+    private fun getCachedVideo(key: String): NetVideo? {
+        val entry = videoCache[key] ?: return null
+        val remainingSec = (entry.expiresAtMs - System.currentTimeMillis()) / 1000L
+        if (remainingSec <= EXPIRY_SAFETY_SEC) {
+            videoCache.remove(key)
+            return null
+        }
+        return entry.video.copy(stream = entry.video.stream.copy(expiresInSec = remainingSec))
+    }
+
+    private fun putCachedVideo(key: String, video: NetVideo, expiresInSec: Long) {
+        if (videoCache.size >= MAX_CACHE_ENTRIES) {
+            val now = System.currentTimeMillis()
+            videoCache.entries.removeIf { it.value.expiresAtMs <= now + EXPIRY_SAFETY_SEC * 1000L }
+            if (videoCache.size >= MAX_CACHE_ENTRIES) videoCache.clear()
+        }
+        videoCache[key] = CachedVideo(
+            video = video,
+            expiresAtMs = System.currentTimeMillis() + expiresInSec * 1000L,
+        )
+    }
+
+    @Throws(IOException::class)
+    private fun resolveAudioForVideoId(
+        videoId: String,
+        quality: AudioQuality,
+        cachePolicy: NetStream.Cache,
+    ): NetStream {
+        innerTube.ensureVisitorData()
+
+        val startedAt = System.currentTimeMillis()
+        val orderedClients = buildClientOrder(config.streamClient)
+        val nonBlocked = orderedClients.filterNot { isTemporarilyBlocked(videoId, it.key) }
+        val clientsToTry = nonBlocked.ifEmpty { orderedClients }
+        val errors = mutableListOf<String>()
+
+        for (profile in clientsToTry) {
+            if (System.currentTimeMillis() - startedAt > MAX_RESOLVE_BUDGET_MS) {
+                errors += "timeout budget reached before ${profile.key}"
+                break
+            }
+
+            val response = try {
+                innerTube.player(videoId = videoId, profile = profile)
+            } catch (e: IOException) {
+                if (e.message?.contains("HTTP 400") == true) innerTube.resetVisitorData()
+                markClientFailed(videoId, profile.key)
+                errors += "${profile.key}: ${e.message}"
+                continue
+            }
+
+            val playability = response.optJSONObject("playabilityStatus")
+            val status = playability?.optString("status").orEmpty()
+            if (status != "OK") {
+                val reason = playability?.optString("reason").orEmpty().ifBlank { status.ifBlank { "unplayable" } }
+                markClientFailed(videoId, profile.key)
+                errors += "${profile.key}: $reason"
+                continue
+            }
+
+            val expectedDurationMs = response.optJSONObject("videoDetails")
+                ?.optString("lengthSeconds")
+                ?.toLongOrNull()
+                ?.takeIf { it > 0 }
+                ?.times(1000L)
+
+            val streamingData = response.optJSONObject("streamingData")
+            if (streamingData == null) {
+                markClientFailed(videoId, profile.key)
+                errors += "${profile.key}: missing streamingData"
+                continue
+            }
+
+            val apiExpireSec = streamingData.optString("expiresInSeconds").toLongOrNull()
+                ?: streamingData.optLong("expiresInSeconds", -1L).takeIf { it > 0 }
+            val loudnessLufs = extractLoudnessLufs(response)
+            val candidates = extractAudioCandidates(streamingData, expectedDurationMs, quality)
+
+            for (candidate in candidates.take(MAX_FORMATS_TO_PROBE)) {
+                if (System.currentTimeMillis() - startedAt > MAX_RESOLVE_BUDGET_MS) break
+                val acceptedHeaders = probeHeaders(candidate.url, candidate.contentLength, profile) ?: continue
+                val expiresInSec = resolveExpireSeconds(apiExpireSec, candidate.url)
+                lastSuccessfulClientKey = profile.key
+                return NetStream(
+                    uri = candidate.url,
+                    mimeType = candidate.mimeType,
+                    bitrate = candidate.bitrate,
+                    contentLength = candidate.contentLength,
+                    expiresInSec = expiresInSec,
+                    headers = acceptedHeaders,
+                    loudnessLufs = loudnessLufs,
+                    format = NetStream.Format.FILE,
+                    cache = cachePolicy,
+                )
+            }
+
+            // HLS fallback
+            val hlsUrl = streamingData.optString("hlsManifestUrl").takeIf { it.startsWith("https://") }
+            if (hlsUrl != null && System.currentTimeMillis() - startedAt <= MAX_RESOLVE_BUDGET_MS) {
+                val hlsHeaders: Map<String, String>? = when {
+                    innerTube.probeHlsManifest(hlsUrl) -> emptyMap()
+                    else -> {
+                        val uaHeaders = mapOf("User-Agent" to profile.userAgent)
+                        if (innerTube.probeHlsManifest(hlsUrl, uaHeaders)) uaHeaders else null
+                    }
+                }
+                if (hlsHeaders != null) {
+                    val expiresInSec = resolveExpireSeconds(apiExpireSec, hlsUrl)
+                    lastSuccessfulClientKey = profile.key
+                    return NetStream(
+                        uri = hlsUrl,
+                        mimeType = "application/vnd.apple.mpegurl",
+                        bitrate = 0,
+                        contentLength = -1L,
+                        expiresInSec = expiresInSec,
+                        headers = hlsHeaders,
+                        loudnessLufs = loudnessLufs,
+                        format = NetStream.Format.HLS,
+                        cache = cachePolicy,
+                    )
+                }
+            }
+
+            markClientFailed(videoId, profile.key)
+            errors += "${profile.key}: stream probe rejected"
+        }
+
+        throw IOException("Unable to resolve playable audio stream for $videoId (${errors.joinToString("; ")})")
+    }
+
+    private fun probeHeaders(
+        url: String,
+        contentLength: Long,
+        profile: InnerTubeBridgeClient.ClientProfile,
+    ): Map<String, String>? {
+        if (innerTube.probePlainRange(url, contentLength) in 200..299) {
+            return emptyMap()
+        }
+        val uaHeaders = mapOf("User-Agent" to profile.userAgent)
+        if (innerTube.probeRange(url, contentLength, uaHeaders) in 200..299) {
+            return uaHeaders
+        }
+        return null
+    }
+
+    private fun buildPreviewStream(previewUrl: String, cachePolicy: NetStream.Cache): NetStream =
+        NetStream(
+            uri = previewUrl,
+            mimeType = "audio/mpeg",
+            bitrate = 128_000,
+            contentLength = -1L,
+            expiresInSec = 600L,
+            headers = emptyMap(),
+            format = NetStream.Format.FILE,
+            cache = cachePolicy,
+        )
+
+    private fun buildClientOrder(preference: StreamClientPreference): List<InnerTubeBridgeClient.ClientProfile> {
+        val preferred = when (preference) {
+            StreamClientPreference.AUTO -> null
+            StreamClientPreference.VISIONOS -> InnerTubeBridgeClient.VISIONOS
+            StreamClientPreference.ANDROID_VR -> InnerTubeBridgeClient.ANDROID_VR_1_65_10
+            StreamClientPreference.IOS -> InnerTubeBridgeClient.IOS
+        }
+        val sticky = lastSuccessfulClientKey?.let { key ->
+            InnerTubeBridgeClient.DEFAULT_STREAM_CLIENTS.find { it.key == key }
+        }
+        return buildList {
+            preferred?.let(::add)
+            sticky?.takeIf { it != preferred }?.let(::add)
+            addAll(InnerTubeBridgeClient.DEFAULT_STREAM_CLIENTS)
+        }.distinctBy { it.key }
+    }
+
+    private fun extractAudioCandidates(
+        streamingData: JSONObject,
+        expectedDurationMs: Long?,
+        quality: AudioQuality,
+    ): List<AudioFormatCandidate> {
+        val adaptive = streamingData.optJSONArray("adaptiveFormats") ?: return emptyList()
+        val formats = mutableListOf<AudioFormatCandidate>()
+
+        for (i in 0 until adaptive.length()) {
+            val obj = adaptive.optJSONObject(i) ?: continue
+            val rawUrl = obj.optString("url").takeIf { it.startsWith("https://") } ?: continue
+            val fullMime = obj.optString("mimeType")
+            if (!fullMime.startsWith("audio/", ignoreCase = true)) continue
+
+            val audioTrack = obj.optJSONObject("audioTrack")
+            if (audioTrack != null && audioTrack.has("audioIsDefault") && !audioTrack.optBoolean("audioIsDefault", true)) {
+                continue
+            }
+
+            val approxDurationMs = obj.optString("approxDurationMs").toLongOrNull()
+                ?: obj.optLong("approxDurationMs", -1L).takeIf { it > 0 }
+            if (isLikelyPreview(approxDurationMs, expectedDurationMs)) continue
+
+            val baseMime = fullMime.substringBefore(';').trim().lowercase()
+            val bitrate = obj.optInt("averageBitrate").takeIf { it > 0 } ?: obj.optInt("bitrate", 0)
+            val contentLength = obj.optString("contentLength").toLongOrNull()
+                ?: obj.optLong("contentLength", -1L)
+            val itag = obj.optInt("itag", 0)
+
+            formats += AudioFormatCandidate(
+                itag = itag,
+                url = rawUrl,
+                mimeType = baseMime,
+                bitrate = bitrate,
+                contentLength = contentLength,
+                approxDurationMs = approxDurationMs,
+            )
+        }
+
+        return when (quality) {
+            AudioQuality.LOW -> formats.sortedWith(
+                compareBy<AudioFormatCandidate> { it.bitrate <= 0 }
+                    .thenBy { it.bitrate }
+                    .thenByDescending { it.mimeType == "audio/mp4" },
+            )
+            AudioQuality.AUTO, AudioQuality.HIGH -> formats.sortedWith(
+                compareByDescending<AudioFormatCandidate> { it.bitrate }
+                    .thenByDescending { it.mimeType == "audio/webm" || it.itag == 251 }
+                    .thenByDescending { it.mimeType == "audio/mp4" || it.itag == 140 },
+            )
+        }
+    }
+
+    private fun extractVideoCandidates(
+        streamingData: JSONObject,
+        maxHeight: Int,
+    ): List<VideoFormatCandidate> {
+        val adaptive = streamingData.optJSONArray("adaptiveFormats") ?: return emptyList()
+        val formats = mutableListOf<VideoFormatCandidate>()
+        for (i in 0 until adaptive.length()) {
+            val obj = adaptive.optJSONObject(i) ?: continue
+            val rawUrl = obj.optString("url").takeIf { it.startsWith("https://") } ?: continue
+            val fullMime = obj.optString("mimeType")
+            if (!fullMime.startsWith("video/", ignoreCase = true)) continue
+            val height = obj.optInt("height", 0)
+            if (height <= 0) continue
+
+            val baseMime = fullMime.substringBefore(';').trim().lowercase()
+            val bitrate = obj.optInt("averageBitrate").takeIf { it > 0 } ?: obj.optInt("bitrate", 0)
+            val contentLength = obj.optString("contentLength").toLongOrNull()
+                ?: obj.optLong("contentLength", -1L)
+            val itag = obj.optInt("itag", 0)
+
+            formats += VideoFormatCandidate(
+                itag = itag,
+                url = rawUrl,
+                mimeType = baseMime,
+                fullMimeType = fullMime,
+                height = height,
+                bitrate = bitrate,
+                contentLength = contentLength,
+            )
+        }
+        if (formats.isEmpty()) return emptyList()
+
+        val cap = if (maxHeight > 0) maxHeight else 720
+        val withinCap = formats.filter { it.height <= cap }
+        val pool = withinCap.ifEmpty { formats }
+        return pool.sortedWith(
+            compareByDescending<VideoFormatCandidate> { it.height <= cap }
+                .thenByDescending { if (withinCap.isNotEmpty()) it.height else -it.height }
+                .thenByDescending { it.mimeType == "video/mp4" && it.fullMimeType.contains("avc1", ignoreCase = true) }
+                .thenByDescending { it.mimeType == "video/mp4" }
+                .thenByDescending { it.bitrate },
+        )
+    }
+
+    private fun currentCachePolicy(): NetStream.Cache =
+        if (config.allowOfflineCache) NetStream.Cache.KEEP else NetStream.Cache.NONE
+
+    private fun isLikelyPreview(formatDurationMs: Long?, expectedDurationMs: Long?): Boolean {
+        if (formatDurationMs == null || expectedDurationMs == null) return false
+        if (expectedDurationMs < 45_000L) return false
+        return formatDurationMs < (expectedDurationMs * 0.5).toLong()
+    }
+
+    private fun getCached(key: String): NetStream? {
+        val entry = streamCache[key] ?: return null
+        val remainingSec = (entry.expiresAtMs - System.currentTimeMillis()) / 1000L
+        if (remainingSec <= EXPIRY_SAFETY_SEC) {
+            streamCache.remove(key)
+            return null
+        }
+        return entry.stream.copy(expiresInSec = remainingSec)
+    }
+
+    private fun putCached(key: String, stream: NetStream, expiresInSec: Long) {
+        if (streamCache.size >= MAX_CACHE_ENTRIES) {
+            val now = System.currentTimeMillis()
+            streamCache.entries.removeIf { it.value.expiresAtMs <= now + EXPIRY_SAFETY_SEC * 1000L }
+            if (streamCache.size >= MAX_CACHE_ENTRIES) streamCache.clear()
+        }
+        streamCache[key] = CachedStream(
+            stream = stream,
+            expiresAtMs = System.currentTimeMillis() + expiresInSec * 1000L,
+        )
+    }
+
+    private fun markClientFailed(videoId: String, clientKey: String) {
+        failedClientsUntil["$videoId:$clientKey"] = System.currentTimeMillis() + FAILED_CLIENT_BACKOFF_MS
+    }
+
+    private fun isTemporarilyBlocked(videoId: String, clientKey: String): Boolean {
+        val key = "$videoId:$clientKey"
+        val until = failedClientsUntil[key] ?: return false
+        if (until <= System.currentTimeMillis()) {
+            failedClientsUntil.remove(key)
+            return false
+        }
+        return true
+    }
+
+    companion object {
+        private const val MAX_RESOLVE_BUDGET_MS = 11_500L
+        private const val MAX_VIDEO_RESOLVE_BUDGET_MS = 22_000L
+        private const val MAX_FORMATS_TO_PROBE = 3
+        private const val MAX_CACHE_ENTRIES = 128
+        private const val MAX_MATCH_CACHE_ENTRIES = 512
+        private const val EXPIRY_SAFETY_SEC = 60L
+        private const val DEFAULT_EXPIRE_SEC = 300L
+        private const val FAILED_CLIENT_BACKOFF_MS = 10 * 60 * 1000L
+
+        private fun extractLoudnessLufs(playerResponse: JSONObject): Float? {
+            val audioConfig = playerResponse.optJSONObject("playerConfig")
+                ?.optJSONObject("audioConfig") ?: return null
+            if (!audioConfig.has("loudnessDb")) return null
+            val loudnessDb = audioConfig.optDouble("loudnessDb", Double.NaN)
+            if (loudnessDb.isNaN()) return null
+            val lufs = (-14.0 + loudnessDb).toFloat()
+            return lufs.takeIf { it in -70f..0f }
+        }
+
+        private fun resolveExpireSeconds(apiExpireSec: Long?, url: String): Long {
+            if (apiExpireSec != null && apiExpireSec > 0) return apiExpireSec
+            val expireEpoch = url.toHttpUrlOrNull()?.queryParameter("expire")?.toLongOrNull()
+            if (expireEpoch != null) {
+                val remaining = expireEpoch - (System.currentTimeMillis() / 1000L)
+                if (remaining > 0) return remaining
+            }
+            return DEFAULT_EXPIRE_SEC
+        }
+    }
+}

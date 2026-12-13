@@ -1,0 +1,639 @@
+package io.github.axtraplugins.ryzumi.spotify.stream
+
+import io.github.axtraplugins.ryzumi.spotify.config.SpotifyConfig
+import io.github.axtraplugins.ryzumi.spotify.parser.SpotifyTrackMatcher
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.IOException
+import java.net.URLDecoder
+import java.util.concurrent.TimeUnit
+
+/**
+ * Lightweight YouTube Music InnerTube bridge client used exclusively to match Spotify tracks
+ * to full-length, DRM-free, plain-HTTP range-readable audio/video streams for Axtra MP.
+ */
+class InnerTubeBridgeClient(
+    private val config: SpotifyConfig,
+    private val http: OkHttpClient = defaultApiClient(),
+    private val plainProbeHttp: OkHttpClient = defaultProbeClient(),
+) {
+    data class ClientProfile(
+        val key: String,
+        val clientName: String,
+        val clientVersion: String,
+        val clientId: String,
+        val userAgent: String,
+        val apiBaseUrl: String,
+        val origin: String? = null,
+        val referer: String? = null,
+        val osName: String? = null,
+        val osVersion: String? = null,
+        val deviceMake: String? = null,
+        val deviceModel: String? = null,
+        val androidSdkVersion: Int? = null,
+    ) {
+        fun buildContextJson(hl: String, gl: String, visitorData: String?): JSONObject {
+            val clientObj = JSONObject().apply {
+                put("clientName", clientName)
+                put("clientVersion", clientVersion)
+                put("hl", hl)
+                put("gl", gl)
+                osName?.let { put("osName", it) }
+                osVersion?.let { put("osVersion", it) }
+                deviceMake?.let { put("deviceMake", it) }
+                deviceModel?.let { put("deviceModel", it) }
+                androidSdkVersion?.let { put("androidSdkVersion", it) }
+                if (!visitorData.isNullOrBlank()) put("visitorData", visitorData)
+            }
+            return JSONObject().apply { put("client", clientObj) }
+        }
+    }
+
+    @Volatile
+    private var cachedCatalogVisitorData: String? = null
+
+    @Volatile
+    private var cachedAnonymousVisitorData: String? = null
+
+    fun clearSession() {
+        cachedCatalogVisitorData = null
+        cachedAnonymousVisitorData = null
+    }
+
+    fun resetVisitorData() {
+        cachedAnonymousVisitorData = null
+    }
+
+    fun ensureVisitorData(): String? {
+        cachedAnonymousVisitorData?.takeIf { it.isNotBlank() }?.let { return it }
+        val request = Request.Builder()
+            .url("https://music.youtube.com/sw.js_data")
+            .header("User-Agent", WEB_REMIX.userAgent)
+            .header("Accept-Language", "${config.languageCode},en;q=0.9")
+            .get()
+            .build()
+        return runCatching {
+            http.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) return@use null
+                val raw = response.body?.string()?.removePrefix(")]}'") ?: return@use null
+                val root = JSONArray(raw)
+                val rawVd = root.optJSONArray(0)
+                    ?.optJSONArray(2)
+                    ?.optJSONArray(0)
+                    ?.optJSONArray(0)
+                    ?.optString(13)
+                    ?.takeIf { it.isNotBlank() }
+                val vd = rawVd?.let { runCatching { URLDecoder.decode(it, "UTF-8") }.getOrDefault(it) }
+                if (vd != null) cachedAnonymousVisitorData = vd
+                vd
+            }
+        }.getOrNull()
+    }
+
+    @Throws(IOException::class)
+    fun searchCandidates(query: String, videosOnly: Boolean = false): List<SpotifyTrackMatcher.Candidate> {
+        val body = JSONObject().apply {
+            put("query", query)
+            put("params", if (videosOnly) PARAMS_VIDEOS else PARAMS_SONGS)
+        }
+        val response = post("search", WEB_REMIX, body)
+        return parseSearchCandidates(response, isOfficialSong = !videosOnly)
+    }
+
+    @Throws(IOException::class)
+    fun player(videoId: String, profile: ClientProfile): JSONObject {
+        val body = JSONObject().apply {
+            put("videoId", videoId)
+            put("contentCheckOk", true)
+            put("racyCheckOk", true)
+        }
+        return post("player", profile, body)
+    }
+
+    @Throws(IOException::class)
+    fun next(videoId: String): JSONObject {
+        val body = JSONObject().apply {
+            put("videoId", videoId)
+            put("isAudioOnly", true)
+            put("enablePersistentPlaylistPanel", true)
+        }
+        return post("next", WEB_REMIX, body)
+    }
+
+    data class OfficialVideoRef(
+        val videoId: String,
+        val title: String,
+        val durationMs: Long,
+        val thumbnail: String?,
+    )
+
+    /**
+     * Extracts YouTube Music's officially linked `MUSIC_VIDEO_TYPE_OMV` counterpart for
+     * [seedVideoId] from a `next` response (`playlistPanelVideoWrapperRenderer`).
+     */
+    fun parseOfficialMusicVideoFromNext(root: JSONObject, seedVideoId: String): OfficialVideoRef? {
+        val tabs = root.optJSONObject("contents")
+            ?.optJSONObject("singleColumnMusicWatchNextResultsRenderer")
+            ?.optJSONObject("tabbedRenderer")
+            ?.optJSONObject("watchNextTabbedResultsRenderer")
+            ?.optJSONArray("tabs") ?: return null
+        val contents = tabs.optJSONObject(0)
+            ?.optJSONObject("tabRenderer")
+            ?.optJSONObject("content")
+            ?.optJSONObject("musicQueueRenderer")
+            ?.optJSONObject("content")
+            ?.optJSONObject("playlistPanelRenderer")
+            ?.optJSONArray("contents") ?: return null
+
+        for (i in 0 until contents.length()) {
+            val item = contents.optJSONObject(i) ?: continue
+            val direct = item.optJSONObject("playlistPanelVideoRenderer")
+            if (direct != null) {
+                val vid = direct.optString("videoId")
+                if (vid == seedVideoId && extractPanelVideoType(direct) == MUSIC_VIDEO_TYPE_OMV) {
+                    return toOfficialVideoRef(direct, vid)
+                }
+                continue
+            }
+            val wrapper = item.optJSONObject("playlistPanelVideoWrapperRenderer") ?: continue
+            val primary = wrapper.optJSONObject("primaryRenderer")
+                ?.optJSONObject("playlistPanelVideoRenderer")
+            val counterparts = buildList {
+                val arr = wrapper.optJSONArray("counterpart") ?: return@buildList
+                for (j in 0 until arr.length()) {
+                    arr.optJSONObject(j)
+                        ?.optJSONObject("counterpartRenderer")
+                        ?.optJSONObject("playlistPanelVideoRenderer")
+                        ?.let(::add)
+                }
+            }
+            val all = listOfNotNull(primary) + counterparts
+            if (all.none { it.optString("videoId") == seedVideoId }) continue
+            val omv = all.firstOrNull { extractPanelVideoType(it) == MUSIC_VIDEO_TYPE_OMV } ?: return null
+            val omvId = omv.optString("videoId").takeIf { it.isNotBlank() } ?: return null
+            return toOfficialVideoRef(omv, omvId)
+        }
+        return null
+    }
+
+    /**
+     * Searches YouTube Music Videos and strictly returns ONLY an official `MUSIC_VIDEO_TYPE_OMV`
+     * whose title and artist match the Spotify track (ignoring fan uploads, lyric videos, covers).
+     */
+    fun searchOfficialMusicVideo(
+        expectedTitle: String,
+        expectedArtist: String?,
+    ): OfficialVideoRef? {
+        val query = listOfNotNull(expectedTitle, expectedArtist).joinToString(" ").trim()
+        if (query.isEmpty()) return null
+        val body = JSONObject().apply {
+            put("query", query)
+            put("params", PARAMS_VIDEOS)
+        }
+        val root = runCatching { post("search", WEB_REMIX, body) }.getOrNull() ?: return null
+        val expectedTokens = SpotifyTrackMatcher.normalize(expectedTitle)
+            .split(' ').filter { it.isNotBlank() }.toSet()
+        if (expectedTokens.isEmpty()) return null
+        val expectedArtists = expectedArtist.orEmpty()
+            .split(",", "&", "feat.", "ft.")
+            .map { SpotifyTrackMatcher.normalize(it) }
+            .filter { it.length >= 2 }
+        if (expectedArtists.isEmpty()) return null
+
+        val tabs = root.optJSONObject("contents")
+            ?.optJSONObject("tabbedSearchResultsRenderer")
+            ?.optJSONArray("tabs") ?: return null
+        for (t in 0 until tabs.length()) {
+            val sections = tabs.optJSONObject(t)
+                ?.optJSONObject("tabRenderer")
+                ?.optJSONObject("content")
+                ?.optJSONObject("sectionListRenderer")
+                ?.optJSONArray("contents") ?: continue
+            for (s in 0 until sections.length()) {
+                val items = sections.optJSONObject(s)
+                    ?.optJSONObject("musicShelfRenderer")
+                    ?.optJSONArray("contents") ?: continue
+                for (i in 0 until items.length()) {
+                    val renderer = items.optJSONObject(i)
+                        ?.optJSONObject("musicResponsiveListItemRenderer") ?: continue
+                    if (extractResponsiveVideoType(renderer) != MUSIC_VIDEO_TYPE_OMV) continue
+                    val videoId = extractVideoId(renderer) ?: continue
+                    val title = extractFlexColumnText(renderer, 0) ?: continue
+
+                    val candTokens = SpotifyTrackMatcher.normalize(title)
+                        .split(' ').filter { it.isNotBlank() }.toSet()
+                    val matchedTokens = expectedTokens.count { it in candTokens }
+                    val titleOk = if (expectedTokens.size <= 2) {
+                        matchedTokens == expectedTokens.size
+                    } else {
+                        matchedTokens * 100 / expectedTokens.size >= 70
+                    }
+                    if (!titleOk) continue
+
+                    val subtitle = extractFlexColumnText(renderer, 1).orEmpty()
+                    val normSub = SpotifyTrackMatcher.normalize(subtitle)
+                    val normTitle = SpotifyTrackMatcher.normalize(title)
+                    val artistOk = expectedArtists.any { a -> normSub.contains(a) || normTitle.contains(a) }
+                    if (!artistOk) continue
+
+                    val parts = subtitle.split("•").map { it.trim() }
+                    val durationMs = parts.lastOrNull()?.let(::parseDurationMs) ?: 0L
+                    return OfficialVideoRef(
+                        videoId = videoId,
+                        title = title,
+                        durationMs = durationMs,
+                        thumbnail = "https://i.ytimg.com/vi/$videoId/hqdefault.jpg",
+                    )
+                }
+            }
+        }
+        return null
+    }
+
+    private fun toOfficialVideoRef(renderer: JSONObject, videoId: String): OfficialVideoRef {
+        val runs = renderer.optJSONObject("title")?.optJSONArray("runs")
+        val title = buildString {
+            if (runs != null) {
+                for (i in 0 until runs.length()) append(runs.optJSONObject(i)?.optString("text").orEmpty())
+            }
+        }.trim().ifBlank { videoId }
+        val lenRuns = renderer.optJSONObject("lengthText")?.optJSONArray("runs")
+        val lenText = buildString {
+            if (lenRuns != null) {
+                for (i in 0 until lenRuns.length()) append(lenRuns.optJSONObject(i)?.optString("text").orEmpty())
+            }
+        }.trim()
+        val durationMs = parseDurationMs(lenText)
+        return OfficialVideoRef(
+            videoId = videoId,
+            title = title,
+            durationMs = durationMs,
+            thumbnail = "https://i.ytimg.com/vi/$videoId/hqdefault.jpg",
+        )
+    }
+
+    private fun extractPanelVideoType(renderer: JSONObject): String? =
+        renderer.optJSONObject("navigationEndpoint")
+            ?.optJSONObject("watchEndpoint")
+            ?.optJSONObject("watchEndpointMusicSupportedConfigs")
+            ?.optJSONObject("watchEndpointMusicConfig")
+            ?.optString("musicVideoType")
+            ?.takeIf { it.isNotBlank() }
+
+    private fun extractResponsiveVideoType(renderer: JSONObject): String? {
+        renderer.optJSONObject("overlay")
+            ?.optJSONObject("musicItemThumbnailOverlayRenderer")
+            ?.optJSONObject("content")
+            ?.optJSONObject("musicPlayButtonRenderer")
+            ?.optJSONObject("playNavigationEndpoint")
+            ?.optJSONObject("watchEndpoint")
+            ?.optJSONObject("watchEndpointMusicSupportedConfigs")
+            ?.optJSONObject("watchEndpointMusicConfig")
+            ?.optString("musicVideoType")
+            ?.takeIf { it.isNotBlank() }
+            ?.let { return it }
+
+        val runs = renderer.optJSONArray("flexColumns")
+            ?.optJSONObject(0)
+            ?.optJSONObject("musicResponsiveListItemFlexColumnRenderer")
+            ?.optJSONObject("text")
+            ?.optJSONArray("runs") ?: return null
+        for (i in 0 until runs.length()) {
+            val type = runs.optJSONObject(i)
+                ?.optJSONObject("navigationEndpoint")
+                ?.optJSONObject("watchEndpoint")
+                ?.optJSONObject("watchEndpointMusicSupportedConfigs")
+                ?.optJSONObject("watchEndpointMusicConfig")
+                ?.optString("musicVideoType")
+                ?.takeIf { it.isNotBlank() }
+            if (type != null) return type
+        }
+        return null
+    }
+
+    fun probePlainRange(url: String, contentLength: Long = -1L): Int =
+        probeRange(url, contentLength, emptyMap())
+
+    fun probeRange(
+        url: String,
+        contentLength: Long = -1L,
+        headers: Map<String, String> = emptyMap(),
+    ): Int {
+        val probeOffset = when {
+            contentLength > UNCHECKED_PREFIX_BYTES -> contentLength - 1L
+            contentLength in 1L..UNCHECKED_PREFIX_BYTES -> contentLength - 1L
+            else -> UNCHECKED_PREFIX_BYTES
+        }
+        val reqBuilder = Request.Builder()
+            .url(url)
+            .header("Range", "bytes=$probeOffset-$probeOffset")
+            .get()
+        for ((k, v) in headers) reqBuilder.header(k, v)
+        return try {
+            plainProbeHttp.newCall(reqBuilder.build()).execute().use { it.code }
+        } catch (_: IOException) {
+            -1
+        }
+    }
+
+    fun probeHlsManifest(url: String, headers: Map<String, String> = emptyMap()): Boolean {
+        val reqBuilder = Request.Builder().url(url).get()
+        for ((k, v) in headers) reqBuilder.header(k, v)
+        return try {
+            plainProbeHttp.newCall(reqBuilder.build()).execute().use { response ->
+                if (!response.isSuccessful) return@use false
+                val body = response.body?.string().orEmpty()
+                body.contains("#EXTM3U") && !body.contains("#EXT-X-KEY", ignoreCase = true)
+            }
+        } catch (_: IOException) {
+            false
+        }
+    }
+
+    @Throws(IOException::class)
+    private fun post(endpoint: String, profile: ClientProfile, body: JSONObject): JSONObject {
+        val isCatalogClient = profile == WEB_REMIX
+        val visitorData = if (isCatalogClient) cachedCatalogVisitorData else cachedAnonymousVisitorData
+        body.put(
+            "context",
+            profile.buildContextJson(
+                hl = config.languageCode,
+                gl = config.countryCode,
+                visitorData = visitorData,
+            ),
+        )
+        val url = "${profile.apiBaseUrl}$endpoint?prettyPrint=false"
+        val reqBuilder = Request.Builder()
+            .url(url)
+            .header("User-Agent", profile.userAgent)
+            .header("X-Goog-Api-Format-Version", "1")
+            .header("X-YouTube-Client-Name", profile.clientId)
+            .header("X-YouTube-Client-Version", profile.clientVersion)
+            .header("Accept-Language", "${config.languageCode},en;q=0.9")
+            .post(body.toString().toRequestBody(JSON_MEDIA_TYPE))
+
+        profile.origin?.let {
+            reqBuilder.header("Origin", it)
+            reqBuilder.header("X-Origin", it)
+        }
+        profile.referer?.let { reqBuilder.header("Referer", it) }
+        if (!visitorData.isNullOrBlank()) {
+            reqBuilder.header("X-Goog-Visitor-Id", visitorData)
+        }
+
+        http.newCall(reqBuilder.build()).execute().use { response ->
+            val raw = response.body?.string().orEmpty()
+            if (!response.isSuccessful) {
+                throw IOException("InnerTube HTTP ${response.code} on $endpoint")
+            }
+            val json = try {
+                JSONObject(raw)
+            } catch (e: Exception) {
+                throw IOException("Invalid JSON from InnerTube on $endpoint", e)
+            }
+            json.optJSONObject("responseContext")
+                ?.optString("visitorData")
+                ?.takeIf { it.isNotBlank() }
+                ?.let { vd ->
+                    if (isCatalogClient) cachedCatalogVisitorData = vd
+                }
+            return json
+        }
+    }
+
+    private fun parseSearchCandidates(
+        root: JSONObject,
+        isOfficialSong: Boolean,
+    ): List<SpotifyTrackMatcher.Candidate> {
+        val out = mutableListOf<SpotifyTrackMatcher.Candidate>()
+        val tabs = root.optJSONObject("contents")
+            ?.optJSONObject("tabbedSearchResultsRenderer")
+            ?.optJSONArray("tabs") ?: return out
+
+        for (t in 0 until tabs.length()) {
+            val sections = tabs.optJSONObject(t)
+                ?.optJSONObject("tabRenderer")
+                ?.optJSONObject("content")
+                ?.optJSONObject("sectionListRenderer")
+                ?.optJSONArray("contents") ?: continue
+
+            for (s in 0 until sections.length()) {
+                val items = sections.optJSONObject(s)
+                    ?.optJSONObject("musicShelfRenderer")
+                    ?.optJSONArray("contents") ?: continue
+
+                for (i in 0 until items.length()) {
+                    val renderer = items.optJSONObject(i)
+                        ?.optJSONObject("musicResponsiveListItemRenderer") ?: continue
+                    val videoId = extractVideoId(renderer) ?: continue
+                    val title = extractFlexColumnText(renderer, 0) ?: continue
+                    val subtitleText = extractFlexColumnText(renderer, 1).orEmpty()
+                    val parts = subtitleText.split("•").map { it.trim() }.filter { it.isNotEmpty() }
+                    val durationMs = parts.lastOrNull()?.let(::parseDurationMs) ?: 0L
+                    val nonDurationParts = if (durationMs > 0L && parts.size > 1) parts.dropLast(1) else parts
+                    val filteredParts = nonDurationParts.filterNot {
+                        it.equals("Song", ignoreCase = true) ||
+                            it.equals("Video", ignoreCase = true) ||
+                            it.endsWith("views", ignoreCase = true) ||
+                            it.endsWith("plays", ignoreCase = true)
+                    }
+                    val artist = filteredParts.firstOrNull()
+                    val album = filteredParts.getOrNull(1)
+
+                    out += SpotifyTrackMatcher.Candidate(
+                        videoId = videoId,
+                        title = title,
+                        artist = artist,
+                        album = album,
+                        durationMs = durationMs,
+                        isOfficialSong = isOfficialSong,
+                    )
+                }
+            }
+        }
+        return out
+    }
+
+    private fun extractVideoId(renderer: JSONObject): String? {
+        renderer.optJSONObject("playlistItemData")
+            ?.optString("videoId")
+            ?.takeIf { it.isNotBlank() }
+            ?.let { return it }
+
+        val overlayVideoId = renderer.optJSONObject("overlay")
+            ?.optJSONObject("musicItemThumbnailOverlayRenderer")
+            ?.optJSONObject("content")
+            ?.optJSONObject("musicPlayButtonRenderer")
+            ?.optJSONObject("playNavigationEndpoint")
+            ?.optJSONObject("watchEndpoint")
+            ?.optString("videoId")
+            ?.takeIf { it.isNotBlank() }
+        if (overlayVideoId != null) return overlayVideoId
+
+        val flexCols = renderer.optJSONArray("flexColumns") ?: return null
+        val runs = flexCols.optJSONObject(0)
+            ?.optJSONObject("musicResponsiveListItemFlexColumnRenderer")
+            ?.optJSONObject("text")
+            ?.optJSONArray("runs") ?: return null
+        for (i in 0 until runs.length()) {
+            val vid = runs.optJSONObject(i)
+                ?.optJSONObject("navigationEndpoint")
+                ?.optJSONObject("watchEndpoint")
+                ?.optString("videoId")
+                ?.takeIf { it.isNotBlank() }
+            if (vid != null) return vid
+        }
+        return null
+    }
+
+    private fun extractFlexColumnText(renderer: JSONObject, index: Int): String? {
+        val runs = renderer.optJSONArray("flexColumns")
+            ?.optJSONObject(index)
+            ?.optJSONObject("musicResponsiveListItemFlexColumnRenderer")
+            ?.optJSONObject("text")
+            ?.optJSONArray("runs") ?: return null
+        val sb = StringBuilder()
+        for (i in 0 until runs.length()) {
+            sb.append(runs.optJSONObject(i)?.optString("text").orEmpty())
+        }
+        return sb.toString().trim().takeIf { it.isNotEmpty() }
+    }
+
+    private fun parseDurationMs(raw: String): Long {
+        val parts = raw.trim().split(':').mapNotNull { it.toLongOrNull() }
+        return when (parts.size) {
+            2 -> (parts[0] * 60L + parts[1]) * 1000L
+            3 -> (parts[0] * 3600L + parts[1] * 60L + parts[2]) * 1000L
+            else -> 0L
+        }
+    }
+
+    companion object {
+        private const val API_MUSIC = "https://music.youtube.com/youtubei/v1/"
+        private const val API_YOUTUBEI = "https://youtubei.googleapis.com/youtubei/v1/"
+        private const val API_WWW = "https://www.youtube.com/youtubei/v1/"
+        private const val UNCHECKED_PREFIX_BYTES = 1_000_000L
+        private const val PARAMS_SONGS = "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D"
+        private const val PARAMS_VIDEOS = "EgWKAQIQAWoKEAkQChAFEAMQBA%3D%3D"
+        private const val MUSIC_VIDEO_TYPE_OMV = "MUSIC_VIDEO_TYPE_OMV"
+        private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+
+        val WEB_REMIX = ClientProfile(
+            key = "WEB_REMIX",
+            clientName = "WEB_REMIX",
+            clientVersion = "1.20260707.12.00",
+            clientId = "67",
+            userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0",
+            apiBaseUrl = API_MUSIC,
+            origin = "https://music.youtube.com",
+            referer = "https://music.youtube.com/",
+        )
+
+        val VISIONOS = ClientProfile(
+            key = "VISIONOS@0.1",
+            clientName = "VISIONOS",
+            clientVersion = "0.1",
+            clientId = "101",
+            userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15",
+            apiBaseUrl = API_YOUTUBEI,
+            osName = "visionOS",
+            osVersion = "1.3.21O771",
+            deviceMake = "Apple",
+            deviceModel = "RealityDevice14,1",
+        )
+
+        val ANDROID_VR_1_65_10 = ClientProfile(
+            key = "ANDROID_VR@1.65.10",
+            clientName = "ANDROID_VR",
+            clientVersion = "1.65.10",
+            clientId = "28",
+            userAgent = "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+            apiBaseUrl = API_YOUTUBEI,
+            osName = "Android",
+            osVersion = "12L",
+            deviceMake = "Oculus",
+            deviceModel = "Quest 3",
+            androidSdkVersion = 32,
+        )
+
+        val ANDROID_VR_1_61_48 = ClientProfile(
+            key = "ANDROID_VR@1.61.48",
+            clientName = "ANDROID_VR",
+            clientVersion = "1.61.48",
+            clientId = "28",
+            userAgent = "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12; en_US; Quest 3; Build/SQ3A.220605.009.A1; Cronet/132.0.6808.3)",
+            apiBaseUrl = API_YOUTUBEI,
+            osName = "Android",
+            osVersion = "12",
+            deviceMake = "Oculus",
+            deviceModel = "Quest 3",
+            androidSdkVersion = 32,
+        )
+
+        val IOS = ClientProfile(
+            key = "IOS@21.26.4",
+            clientName = "IOS",
+            clientVersion = "21.26.4",
+            clientId = "5",
+            userAgent = "com.google.ios.youtube/21.26.4 (iPhone16,2; U; CPU iOS 18_3_2;)",
+            apiBaseUrl = API_YOUTUBEI,
+            osName = "iPhone",
+            osVersion = "18.3.2.22D82",
+            deviceMake = "Apple",
+            deviceModel = "iPhone16,2",
+        )
+
+        val TVHTML5_SIMPLY = ClientProfile(
+            key = "TVHTML5_SIMPLY@1.0",
+            clientName = "TVHTML5_SIMPLY",
+            clientVersion = "1.0",
+            clientId = "75",
+            userAgent = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version",
+            apiBaseUrl = API_WWW,
+            origin = "https://www.youtube.com",
+            referer = "https://www.youtube.com/tv",
+        )
+
+        val ANDROID_VR_NO_AUTH = ClientProfile(
+            key = "ANDROID_VR@1.37",
+            clientName = "ANDROID_VR",
+            clientVersion = "1.37",
+            clientId = "28",
+            userAgent = "com.google.android.apps.youtube.vr.oculus/1.37 (Linux; U; Android 12; en_US; Quest 3; Build/SQ3A.220605.009.A1; Cronet/107.0.5284.2)",
+            apiBaseUrl = API_YOUTUBEI,
+            osName = "Android",
+            osVersion = "12",
+            deviceMake = "Oculus",
+            deviceModel = "Quest 3",
+            androidSdkVersion = 32,
+        )
+
+        val DEFAULT_STREAM_CLIENTS: List<ClientProfile> = listOf(
+            VISIONOS,
+            ANDROID_VR_1_65_10,
+            ANDROID_VR_1_61_48,
+            IOS,
+            ANDROID_VR_NO_AUTH,
+            TVHTML5_SIMPLY,
+        )
+
+        fun defaultApiClient(): OkHttpClient = OkHttpClient.Builder()
+            .connectTimeout(6, TimeUnit.SECONDS)
+            .readTimeout(10, TimeUnit.SECONDS)
+            .writeTimeout(10, TimeUnit.SECONDS)
+            .callTimeout(12, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .build()
+
+        fun defaultProbeClient(): OkHttpClient = OkHttpClient.Builder()
+            .connectTimeout(3, TimeUnit.SECONDS)
+            .readTimeout(4, TimeUnit.SECONDS)
+            .callTimeout(5, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .build()
+    }
+}
