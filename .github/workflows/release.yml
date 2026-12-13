@@ -1,0 +1,149 @@
+name: Build & Release Signed APK
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (leave empty to use v<versionName> from app/build.gradle.kts)'
+        required: false
+        default: ''
+      prerelease:
+        description: 'Mark as prerelease'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve release tag
+        id: meta
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [[ -n "${{ inputs.tag }}" ]]; then
+            TAG="${{ inputs.tag }}"
+          else
+            VERSION_NAME=$(grep -Eo 'versionName\s*=\s*"[^"]+"' app/build.gradle.kts | head -n1 | sed -E 's/.*"([^"]+)"/\1/')
+            if [[ -z "${VERSION_NAME}" ]]; then
+              echo "::error::Could not extract versionName from app/build.gradle.kts"
+              exit 1
+            fi
+            TAG="v${VERSION_NAME}"
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "apk_name=axtra-spotify-${TAG}-universal.apk" >> "${GITHUB_OUTPUT}"
+
+          # Determine prerelease flag: manual input OR tag contains '-' (e.g. v1.1.0-beta.1)
+          if [[ "${{ inputs.prerelease }}" == "true" ]] || [[ "${TAG}" == *-* ]]; then
+            echo "prerelease=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "prerelease=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Setup JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Decode signing keystore & write keystore.properties
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [[ -z "${KEYSTORE_BASE64}" || -z "${KEYSTORE_PASSWORD}" || -z "${KEY_ALIAS}" || -z "${KEY_PASSWORD}" ]]; then
+            echo "::error::Missing signing secrets. Configure KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, and KEY_PASSWORD in Repository Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+
+          printf '%s' "${KEYSTORE_BASE64}" | tr -d '\r\n ' | base64 --decode > release-keystore.jks
+
+          cat <<EOF > keystore.properties
+          storeFile=release-keystore.jks
+          storePassword=${KEYSTORE_PASSWORD}
+          keyAlias=${KEY_ALIAS}
+          keyPassword=${KEY_PASSWORD}
+          EOF
+
+      - name: Run unit tests & build signed release APK
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:testDebugUnitTest :app:assembleRelease
+
+      - name: Prepare release artifacts
+        id: artifact
+        shell: bash
+        run: |
+          SRC_APK="app/build/outputs/apk/release/app-release.apk"
+          if [[ ! -f "${SRC_APK}" ]]; then
+            echo "::error::Release APK not found at ${SRC_APK}"
+            exit 1
+          fi
+
+          mkdir -p release-assets
+          OUT_APK="release-assets/${{ steps.meta.outputs.apk_name }}"
+          cp "${SRC_APK}" "${OUT_APK}"
+
+          (cd release-assets && sha256sum "${{ steps.meta.outputs.apk_name }}" > "${{ steps.meta.outputs.apk_name }}.sha256")
+          ls -lh release-assets
+
+      - name: Generate commit changelog
+        id: changelog
+        shell: bash
+        run: |
+          CURRENT_TAG="${{ steps.meta.outputs.tag }}"
+          PREV_TAG=$(git tag --sort=-creatordate | grep -vx "${CURRENT_TAG}" | head -n1 || true)
+
+          {
+            echo "## Spotify for Axtra ${CURRENT_TAG}"
+            echo ""
+            echo "### Changes"
+            if [[ -n "${PREV_TAG}" ]]; then
+              git log "${PREV_TAG}..HEAD" --no-merges --pretty=format:"- %s (%h)"
+            else
+              git log -n 20 --no-merges --pretty=format:"- %s (%h)"
+            fi
+            echo ""
+            echo ""
+            echo "### Requirements"
+            echo "- **Axtra MP** (versionCode 20+)"
+            echo "- **Android 9.0+** (API 28+)"
+          } > release-notes.md
+
+          cat release-notes.md
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: Spotify for Axtra ${{ steps.meta.outputs.tag }}
+          body_path: release-notes.md
+          generate_release_notes: true
+          prerelease: ${{ steps.meta.outputs.prerelease }}
+          files: |
+            release-assets/${{ steps.meta.outputs.apk_name }}
+            release-assets/${{ steps.meta.outputs.apk_name }}.sha256
+
+      - name: Clean up signing files
+        if: always()
+        shell: bash
+        run: rm -f release-keystore.jks keystore.properties
