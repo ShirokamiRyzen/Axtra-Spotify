@@ -2,6 +2,7 @@ package io.github.axtraplugins.ryzumi.spotify
 
 import frb.axtra.network.NetKind
 import frb.axtra.network.NetResult
+import frb.axtra.network.NetTrack
 import frb.axtra.network.NetUnavailable
 import io.github.axtraplugins.ryzumi.spotify.parser.SpotifyParsers
 import io.github.axtraplugins.ryzumi.spotify.parser.SpotifyTrackMatcher
@@ -260,5 +261,63 @@ class SpotifyParsersTest {
             NetUnavailable.Reason.BUSY,
             SpotifyStreamResolver.classifyPlayabilityFailure("UNPLAYABLE", "Too many requests, please try again later"),
         )
+    }
+
+    @Test
+    fun interleaveRoundRobinAlternatesAcrossArtists() {
+        val a1 = NetTrack("spotify:t1", "Song A1", "Artist A", 180_000L, null)
+        val a2 = NetTrack("spotify:t2", "Song A2", "Artist A", 180_000L, null)
+        val b1 = NetTrack("spotify:t3", "Song B1", "Artist B", 180_000L, null)
+        val c1 = NetTrack("spotify:t4", "Song C1", "Artist C", 180_000L, null)
+
+        val interleaved = SpotifyNetworkSource.interleaveRoundRobin(
+            listOf(listOf(a1, a2), emptyList(), listOf(b1), listOf(c1)),
+        )
+        assertEquals(listOf(a1, b1, c1, a2), interleaved)
+    }
+
+    @Test
+    fun buildSimilarQueueExcludesSeedFiltersNoiseDedupsAndSpacesArtists() {
+        val seed = NetTrack("spotify:large?t=seed1", "Orange", "7!!", 350_000L, null)
+        val related = listOf(
+            NetTrack("spotify:t_rel1", "Utakata Hanabi", "supercell", 360_000L, null),
+            NetTrack("spotify:t_rel2", "Hikarunara", "Goose house", 253_000L, null),
+            NetTrack("spotify:t_rel3", "Sparkle", "RADWIMPS", 410_000L, null),
+            NetTrack("spotify:t_rel4", "Secret Base", "Cytharia", 330_000L, null),
+            NetTrack("spotify:t_karaoke", "Orange (Karaoke Version)", "Party Tyme", 200_000L, null),
+        )
+        val seedArtistTracks = listOf(
+            // Duplicate of seed by normalized title+artist (different track id) -> excluded
+            NetTrack("spotify:large?t=seed_dup", "Orange (Acoustic)", "7!!", 350_000L, null),
+            NetTrack("spotify:t_s1", "Lovers", "7!!", 230_000L, null),
+            NetTrack("spotify:t_s2", "Bye Bye", "7!!", 240_000L, null),
+            NetTrack("spotify:t_s3", "Rewind", "7!!", 250_000L, null),
+            NetTrack("spotify:t_s4", "Start Line", "7!!", 260_000L, null),
+        )
+        val fallback = listOf(
+            // Duplicate of t_rel1 by track id -> excluded
+            NetTrack("spotify:small?t=t_rel1", "Utakata Hanabi", "supercell", 360_000L, null),
+            NetTrack("spotify:t_fb1", "Kataomoi", "Aimer", 207_000L, null),
+        )
+
+        val queue = SpotifyNetworkSource.buildSimilarQueue(
+            seedTrackId = "seed1",
+            seedTrack = seed,
+            primaryTracks = emptyList(),
+            relatedArtistTracks = related,
+            seedArtistTracks = seedArtistTracks,
+            fallbackTracks = fallback,
+        )
+
+        assertTrue(queue.none { it.uri.contains("seed_dup") })
+        assertTrue(queue.none { it.uri == "spotify:t_karaoke" })
+        assertTrue(queue.none { it.uri == "spotify:small?t=t_rel1" })
+        assertTrue(queue.any { it.uri == "spotify:t_fb1" })
+        // Seed artist should be capped and spaced while other artists are available
+        val headArtists = queue.take(7).map { it.artist }
+        assertTrue(headArtists.count { it == "7!!" } <= 2)
+        for (i in 0 until 6) {
+            assertTrue("Adjacent duplicate artist at index $i", queue[i].artist != queue[i + 1].artist)
+        }
     }
 }

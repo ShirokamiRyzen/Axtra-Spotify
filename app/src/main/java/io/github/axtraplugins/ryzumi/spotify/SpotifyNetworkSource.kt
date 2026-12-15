@@ -20,10 +20,14 @@ import io.github.axtraplugins.ryzumi.spotify.spotify.SpotifyPathfinderClient
 import io.github.axtraplugins.ryzumi.spotify.stream.InnerTubeBridgeClient
 import io.github.axtraplugins.ryzumi.spotify.stream.SpotifyStreamResolver
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.abs
 
 class SpotifyNetworkSource(
     private val config: SpotifyConfig,
@@ -279,42 +283,63 @@ class SpotifyNetworkSource(
 
     override suspend fun similar(uri: String): List<NetTrack> = withContext(Dispatchers.IO) {
         val trackId = requireTrackId(uri)
+        val startedAt = System.currentTimeMillis()
         val seedTrack = runCatching { loadTrackExtras(trackId).track }.getOrNull() ?: return@withContext emptyList()
-        val out = mutableListOf<NetTrack>()
-        val seen = hashSetOf(seedTrack.uri)
 
-        if (!api.shouldUsePathfinder()) {
-            val recTracks = runCatching {
-                val resp = api.getRecommendations(seedTrackId = trackId, limit = 25)
+        val primaryTracks = if (!api.shouldUsePathfinder()) {
+            runCatching {
+                val resp = api.getRecommendations(seedTrackId = trackId, limit = 50)
                 SpotifyParsers.parseTrackList(resp, "tracks")
             }.getOrDefault(emptyList())
-            if (recTracks.isNotEmpty()) {
-                recTracks.forEach(::cacheTrack)
-                return@withContext recTracks.filterNot { it.uri == uri }
-            }
+        } else {
+            emptyList()
         }
 
-        // Artist top tracks via Pathfinder or REST
-        seedTrack.artistId?.let { artId ->
-            runCatching { artist(artId).songs }.getOrDefault(emptyList()).forEach { t ->
-                if (seen.add(t.uri)) {
-                    cacheTrack(t)
-                    out += t
-                }
+        val seedArtistPage = seedTrack.artistId?.let { artId ->
+            if (System.currentTimeMillis() - startedAt < SIMILAR_BUDGET_MS) {
+                runCatching { artist(artId) }.getOrNull()
+            } else {
+                null
             }
+        }
+        val seedArtistTracks = seedArtistPage?.songs.orEmpty()
+
+        val relatedArtists = seedArtistPage?.related.orEmpty().take(MAX_RELATED_ARTISTS)
+        val relatedArtistTracks = if (relatedArtists.isNotEmpty() && System.currentTimeMillis() - startedAt < SIMILAR_BUDGET_MS) {
+            val lists = coroutineScope {
+                relatedArtists.map { rel ->
+                    async {
+                        runCatching { artist(rel.id).songs }.getOrDefault(emptyList())
+                    }
+                }.awaitAll()
+            }
+            interleaveRoundRobin(lists)
+        } else {
+            emptyList()
         }
 
-        // Supplement with search for the artist/track
-        val query = seedTrack.artist?.takeIf { it.isNotBlank() } ?: seedTrack.title
-        runCatching {
-            search(query, NetKind.SONGS).filterIsInstance<NetResult.Song>().map { it.track }
-        }.getOrDefault(emptyList()).forEach { t ->
-            if (seen.add(t.uri)) {
-                cacheTrack(t)
-                out += t
-            }
+        val fallbackTracks = if (
+            primaryTracks.size + relatedArtistTracks.size + seedArtistTracks.size < MIN_SIMILAR_CANDIDATES &&
+            System.currentTimeMillis() - startedAt < SIMILAR_BUDGET_MS
+        ) {
+            val query = seedTrack.artist?.takeIf { it.isNotBlank() } ?: seedTrack.title
+            runCatching {
+                search(query, NetKind.SONGS).filterIsInstance<NetResult.Song>().map { it.track }
+            }.getOrDefault(emptyList())
+        } else {
+            emptyList()
         }
-        out
+
+        val result = buildSimilarQueue(
+            seedTrackId = trackId,
+            seedTrack = seedTrack,
+            primaryTracks = primaryTracks,
+            relatedArtistTracks = relatedArtistTracks,
+            seedArtistTracks = seedArtistTracks,
+            fallbackTracks = fallbackTracks,
+        )
+        result.forEach(::cacheTrack)
+        result
     }
 
     override suspend fun stream(uri: String): NetStream = withContext(Dispatchers.IO) {
@@ -593,5 +618,191 @@ class SpotifyNetworkSource(
         private const val MAX_FEED_TRACKS = 120
         private const val FEED_BUDGET_MS = 18_000L
         private const val MAX_TRACK_CACHE_ENTRIES = 512
+        private const val SIMILAR_BUDGET_MS = 18_000L
+        private const val MAX_RELATED_ARTISTS = 6
+        private const val MIN_SIMILAR_CANDIDATES = 15
+        private const val MAX_SIMILAR_TRACKS = 80
+        private const val PRIMARY_HEAD_COUNT = 4
+        private const val ARTIST_MIN_GAP = 2
+        private const val MAX_SEED_ARTIST_IN_TOP_WINDOW = 3
+        private const val TOP_WINDOW_SIZE = 15
+
+        private val PAREN_REGEX = Regex("\\s*[(\\[][^)\\]]*[)\\]]")
+        private val NON_ALNUM_REGEX = Regex("[^\\p{L}\\p{N}\\s]+")
+        private val SPACE_REGEX = Regex("\\s+")
+        private val NOISE_TITLE_KEYWORDS = listOf(
+            "karaoke",
+            "made popular by",
+            "in the style of",
+            "originally performed by",
+            "tribute to",
+        )
+
+        internal fun interleaveRoundRobin(lists: List<List<NetTrack>>): List<NetTrack> {
+            val nonEmpty = lists.filter { it.isNotEmpty() }
+            if (nonEmpty.isEmpty()) return emptyList()
+            val maxLen = nonEmpty.maxOf { it.size }
+            val out = mutableListOf<NetTrack>()
+            for (idx in 0 until maxLen) {
+                for (list in nonEmpty) {
+                    if (idx < list.size) out += list[idx]
+                }
+            }
+            return out
+        }
+
+        internal fun buildSimilarQueue(
+            seedTrackId: String,
+            seedTrack: NetTrack,
+            primaryTracks: List<NetTrack>,
+            relatedArtistTracks: List<NetTrack>,
+            seedArtistTracks: List<NetTrack>,
+            fallbackTracks: List<NetTrack>,
+            maxTracks: Int = MAX_SIMILAR_TRACKS,
+        ): List<NetTrack> {
+            val seedSignature = trackDedupeKey(seedTrack)
+            val seedArtist = normalizePrimaryArtist(seedTrack.artist)
+            val seedIsNoise = isLowQualityQueueNoise(seedTrack)
+
+            val seenIds = HashSet<String>().apply {
+                add(seedTrack.uri)
+                add(seedTrackId)
+            }
+            val seenKeys = HashSet<String>().apply {
+                if (seedSignature != null) add(seedSignature)
+            }
+
+            fun dedupe(tracks: List<NetTrack>): List<NetTrack> {
+                val out = mutableListOf<NetTrack>()
+                for (track in tracks) {
+                    val id = SpotifyParsers.extractTrackIdFromUri(track.uri) ?: track.uri
+                    if (!seenIds.add(id)) continue
+                    seenIds.add(track.uri)
+                    val key = trackDedupeKey(track)
+                    if (key != null && !seenKeys.add(key)) continue
+                    out += track
+                }
+                return out
+            }
+
+            val dedupedPrimary = dedupe(primaryTracks)
+            val dedupedRelated = dedupe(relatedArtistTracks)
+            val dedupedSeedArtist = dedupe(seedArtistTracks)
+            val dedupedFallback = dedupe(fallbackTracks)
+
+            val totalCount = dedupedPrimary.size + dedupedRelated.size + dedupedSeedArtist.size + dedupedFallback.size
+            val cleanPrimary = filterQueueNoise(dedupedPrimary, seedIsNoise, totalCount)
+            val cleanRelated = filterQueueNoise(dedupedRelated, seedIsNoise, totalCount)
+            val cleanSeedArtist = filterQueueNoise(dedupedSeedArtist, seedIsNoise, totalCount)
+            val cleanFallback = filterQueueNoise(dedupedFallback, seedIsNoise, totalCount)
+
+            val blended = mutableListOf<NetTrack>()
+            if (cleanPrimary.isNotEmpty()) {
+                blended.addAll(cleanPrimary.take(PRIMARY_HEAD_COUNT))
+                val tailPrimary = cleanPrimary.drop(PRIMARY_HEAD_COUNT)
+                var relIdx = 0
+                var seedIdx = 0
+                for (i in tailPrimary.indices) {
+                    blended.add(tailPrimary[i])
+                    if ((i + 1) % 2 == 0 && relIdx < cleanRelated.size) {
+                        blended.add(cleanRelated[relIdx++])
+                    }
+                    if ((i + 1) % 4 == 0 && seedIdx < cleanSeedArtist.size) {
+                        blended.add(cleanSeedArtist[seedIdx++])
+                    }
+                }
+                while (relIdx < cleanRelated.size || seedIdx < cleanSeedArtist.size) {
+                    repeat(2) {
+                        if (relIdx < cleanRelated.size) blended.add(cleanRelated[relIdx++])
+                    }
+                    if (seedIdx < cleanSeedArtist.size) blended.add(cleanSeedArtist[seedIdx++])
+                }
+            } else {
+                var seedIdx = 0
+                for (i in cleanRelated.indices) {
+                    blended.add(cleanRelated[i])
+                    if ((i + 1) % 3 == 0 && seedIdx < cleanSeedArtist.size) {
+                        blended.add(cleanSeedArtist[seedIdx++])
+                    }
+                }
+                while (seedIdx < cleanSeedArtist.size) {
+                    blended.add(cleanSeedArtist[seedIdx++])
+                }
+            }
+            blended.addAll(cleanFallback)
+
+            return smoothArtistSpacing(blended, seedArtist).take(maxTracks)
+        }
+
+        private fun filterQueueNoise(
+            tracks: List<NetTrack>,
+            seedIsNoise: Boolean,
+            totalCandidateCount: Int,
+        ): List<NetTrack> {
+            if (seedIsNoise || tracks.isEmpty()) return tracks
+            val filtered = tracks.filterNot(::isLowQualityQueueNoise)
+            return if (filtered.isNotEmpty() || totalCandidateCount >= 10) filtered else tracks
+        }
+
+        private fun isLowQualityQueueNoise(track: NetTrack): Boolean {
+            val titleLower = track.title.lowercase()
+            val artistLower = track.artist.orEmpty().lowercase()
+            return NOISE_TITLE_KEYWORDS.any { kw ->
+                titleLower.contains(kw) || artistLower.contains(kw)
+            }
+        }
+
+        private fun smoothArtistSpacing(
+            tracks: List<NetTrack>,
+            seedArtist: String?,
+        ): List<NetTrack> {
+            if (tracks.size <= 2) return tracks
+            val remaining = tracks.toMutableList()
+            val result = mutableListOf<NetTrack>()
+            var seedArtistInTop = 0
+
+            while (remaining.isNotEmpty()) {
+                val recentArtists = result.takeLast(ARTIST_MIN_GAP)
+                    .mapNotNull { normalizePrimaryArtist(it.artist) }
+                val inTopWindow = result.size < TOP_WINDOW_SIZE
+
+                val pickIdx = remaining.indexOfFirst { candidate ->
+                    val artist = normalizePrimaryArtist(candidate.artist)
+                    val tooClose = artist != null && artist in recentArtists
+                    val exceedsSeedCap = inTopWindow &&
+                        seedArtist != null &&
+                        artist == seedArtist &&
+                        seedArtistInTop >= MAX_SEED_ARTIST_IN_TOP_WINDOW
+                    !tooClose && !exceedsSeedCap
+                }.takeIf { it >= 0 } ?: 0
+
+                val chosen = remaining.removeAt(pickIdx)
+                if (inTopWindow && seedArtist != null && normalizePrimaryArtist(chosen.artist) == seedArtist) {
+                    seedArtistInTop++
+                }
+                result.add(chosen)
+            }
+            return result
+        }
+
+        private fun trackDedupeKey(track: NetTrack): String? {
+            val baseTitle = normalizeForMatch(track.title.replace(PAREN_REGEX, " "))
+                .ifEmpty { normalizeForMatch(track.title) }
+            val artist = normalizePrimaryArtist(track.artist) ?: return null
+            if (baseTitle.isEmpty()) return null
+            return "$baseTitle|$artist"
+        }
+
+        private fun normalizePrimaryArtist(raw: String?): String? =
+            raw?.split(",", "&", " feat.", " ft.", " x ", "·")
+                ?.firstOrNull()
+                ?.let(::normalizeForMatch)
+                ?.takeIf { it.isNotBlank() }
+
+        private fun normalizeForMatch(value: String): String =
+            value.lowercase()
+                .replace(NON_ALNUM_REGEX, " ")
+                .replace(SPACE_REGEX, " ")
+                .trim()
     }
 }
