@@ -351,17 +351,39 @@ class SpotifyAuthManager(
             return runCatching { JSONObject(raw) }.getOrNull()
         }
 
+        fun sanitizeCookieHeader(raw: String): String {
+            val withoutPrefix = raw.trim().replaceFirst(Regex("(?i)^cookie\\s*:\\s*"), "")
+            val hasSeparators = withoutPrefix.contains('=') || withoutPrefix.contains(';')
+            if (!hasSeparators) {
+                return withoutPrefix.filter { it in '\u0021'..'\u007E' }.trim()
+            }
+            return withoutPrefix
+                .replace("\r\n", ";")
+                .replace('\r', ';')
+                .replace('\n', ';')
+                .split(';')
+                .mapNotNull { part ->
+                    val cleaned = part.filter { it in '\u0020'..'\u007E' }.trim()
+                    val eqIdx = cleaned.indexOf('=')
+                    if (eqIdx <= 0) return@mapNotNull null
+                    val name = cleaned.substring(0, eqIdx).trim()
+                    val value = cleaned.substring(eqIdx + 1).trim()
+                    if (name.isEmpty()) null else "$name=$value"
+                }
+                .joinToString("; ")
+        }
+
         /**
          * Accepts either a raw `sp_dc` token value (e.g. `AQB...`) or a full Cookie header
          * (e.g. `sp_dc=AQB...; sp_key=...`) and returns the `sp_dc` value if present.
          */
         fun extractSpDcCookie(raw: String?): String? {
-            val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-            if (!trimmed.contains('=') && !trimmed.contains(';')) {
+            val cleaned = raw?.let(::sanitizeCookieHeader)?.takeIf { it.isNotEmpty() } ?: return null
+            if (!cleaned.contains('=') && !cleaned.contains(';')) {
                 // User pasted the raw sp_dc token directly
-                return trimmed.takeIf { it.length >= 20 }
+                return cleaned.takeIf { it.length >= 20 }
             }
-            for (part in trimmed.split(';')) {
+            for (part in cleaned.split(';')) {
                 val idx = part.indexOf('=')
                 if (idx > 0) {
                     val key = part.substring(0, idx).trim()
@@ -373,11 +395,11 @@ class SpotifyAuthManager(
         }
 
         fun normalizeCookieHeader(raw: String): String {
-            val trimmed = raw.trim()
-            if (!trimmed.contains('=') && !trimmed.contains(';')) {
-                return "sp_dc=$trimmed"
+            val cleaned = sanitizeCookieHeader(raw)
+            if (!cleaned.contains('=') && !cleaned.contains(';')) {
+                return "sp_dc=$cleaned"
             }
-            return trimmed
+            return cleaned
         }
     }
 }

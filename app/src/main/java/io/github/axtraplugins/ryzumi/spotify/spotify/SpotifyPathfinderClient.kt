@@ -96,6 +96,26 @@ class SpotifyPathfinderClient(
     }
 
     @Throws(IOException::class)
+    fun fetchProfileAttributes(): JSONObject = query(OP_PROFILE_ATTRIBUTES, JSONObject())
+
+    @Throws(IOException::class)
+    fun fetchLibraryV3(limit: Int = 50, offset: Int = 0): JSONObject {
+        val vars = JSONObject().apply {
+            put("filters", org.json.JSONArray())
+            put("order", JSONObject.NULL)
+            put("textFilter", "")
+            put("features", org.json.JSONArray().put("LIKED_SONGS").put("YOUR_EPISODES"))
+            put("limit", limit.coerceIn(1, 50))
+            put("offset", offset.coerceAtLeast(0))
+            put("flatten", false)
+            put("expandedFolders", org.json.JSONArray())
+            put("folderUri", JSONObject.NULL)
+            put("includeFoldersWhenFlattening", true)
+        }
+        return query(OP_LIBRARY_V3, vars)
+    }
+
+    @Throws(IOException::class)
     fun query(
         operationName: String,
         variables: JSONObject,
@@ -243,6 +263,8 @@ class SpotifyPathfinderClient(
         const val OP_FETCH_PLAYLIST = "fetchPlaylist"
         const val OP_ARTIST_OVERVIEW = "queryArtistOverview"
         const val OP_FETCH_LIBRARY_TRACKS = "fetchLibraryTracks"
+        const val OP_PROFILE_ATTRIBUTES = "profileAttributes"
+        const val OP_LIBRARY_V3 = "libraryV3"
 
         private val MAIN_BUNDLE_REGEX = Regex(
             """https://open\.spotifycdn\.com/cdn/build/web-player/web-player\.[0-9a-f]+\.js""",

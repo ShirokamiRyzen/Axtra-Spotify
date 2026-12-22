@@ -468,6 +468,43 @@ class SpotifyNetworkSource(
         api.clearSession()
     }
 
+    suspend fun accountInfo(): SpotifyParsers.AccountInfo? = withContext(Dispatchers.IO) {
+        if (!api.auth.hasSpDcCookie()) return@withContext null
+        val token = api.auth.getAccessToken(forceRefresh = true)
+        if (token.isAnonymous) return@withContext null
+
+        val fromPathfinder = runCatching {
+            SpotifyParsers.parsePathfinderProfile(api.pathfinder.fetchProfileAttributes())
+        }.getOrNull()
+        if (fromPathfinder != null) return@withContext fromPathfinder
+
+        val fromWebApi = runCatching {
+            SpotifyParsers.parseWebApiProfile(api.getCurrentUserProfile())
+        }.getOrNull()
+        if (fromWebApi != null) return@withContext fromWebApi
+
+        SpotifyParsers.AccountInfo(name = "Spotify Account", handle = null, avatarUrl = null)
+    }
+
+    suspend fun userLibraryItems(): Pair<List<SpotifyParsers.LibraryItemRef>, List<SpotifyParsers.LibraryItemRef>> =
+        withContext(Dispatchers.IO) {
+            if (!api.auth.hasSpDcCookie()) return@withContext emptyList<SpotifyParsers.LibraryItemRef>() to emptyList()
+            val fromPathfinder = runCatching {
+                SpotifyParsers.parsePathfinderLibraryV3(api.pathfinder.fetchLibraryV3(limit = 50, offset = 0))
+            }.getOrNull()
+            if (fromPathfinder != null && (fromPathfinder.first.isNotEmpty() || fromPathfinder.second.isNotEmpty())) {
+                return@withContext fromPathfinder
+            }
+
+            val playlists = runCatching {
+                SpotifyParsers.parseWebApiUserPlaylists(api.getUserPlaylists(limit = 50, offset = 0))
+            }.getOrDefault(emptyList())
+            val albums = runCatching {
+                SpotifyParsers.parseWebApiSavedAlbums(api.getSavedAlbums(limit = 50, offset = 0))
+            }.getOrDefault(emptyList())
+            playlists to albums
+        }
+
     private fun loadLikedSongsPlaylist(): NetList {
         if (!api.auth.hasSpDcCookie()) {
             throw IOException("Save a Spotify sp_dc cookie in Settings to access Liked Songs.")

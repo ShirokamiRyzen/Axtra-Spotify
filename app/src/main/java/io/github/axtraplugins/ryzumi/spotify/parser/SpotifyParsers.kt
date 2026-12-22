@@ -926,6 +926,130 @@ object SpotifyParsers {
             .takeIf { it.isNotEmpty() }
     }
 
+    data class AccountInfo(
+        val name: String,
+        val handle: String?,
+        val avatarUrl: String?,
+    )
+
+    data class LibraryItemRef(
+        val id: String,
+        val title: String,
+        val isAlbum: Boolean,
+    )
+
+    fun parsePathfinderProfile(root: JSONObject): AccountInfo? {
+        val profile = root.optJSONObject("data")
+            ?.optJSONObject("me")
+            ?.optJSONObject("profile") ?: return null
+        val username = profile.optString("username").trim().takeIf { it.isNotEmpty() }
+        val name = profile.optString("name").trim().takeIf { it.isNotEmpty() } ?: username ?: return null
+        val handle = username?.takeIf { !it.equals(name, ignoreCase = true) }?.let { "@$it" }
+        val sources = profile.optJSONObject("avatar")?.optJSONArray("sources")
+        var bestAvatar: String? = null
+        var bestWidth = -1
+        if (sources != null) {
+            for (i in 0 until sources.length()) {
+                val src = sources.optJSONObject(i) ?: continue
+                val url = src.optString("url").trim().takeIf { it.isNotEmpty() } ?: continue
+                val w = src.optInt("width", 0)
+                if (w >= bestWidth) {
+                    bestWidth = w
+                    bestAvatar = url
+                }
+            }
+        }
+        return AccountInfo(name = name, handle = handle, avatarUrl = bestAvatar)
+    }
+
+    fun parseWebApiProfile(root: JSONObject): AccountInfo? {
+        val id = root.optString("id").trim().takeIf { it.isNotEmpty() }
+        val name = root.optString("display_name").trim().takeIf { it.isNotEmpty() } ?: id ?: return null
+        val handle = id?.takeIf { !it.equals(name, ignoreCase = true) }?.let { "@$it" }
+        val images = root.optJSONArray("images")
+        var bestAvatar: String? = null
+        var bestWidth = -1
+        if (images != null) {
+            for (i in 0 until images.length()) {
+                val img = images.optJSONObject(i) ?: continue
+                val url = img.optString("url").trim().takeIf { it.isNotEmpty() } ?: continue
+                val w = img.optInt("width", 0)
+                if (w >= bestWidth) {
+                    bestWidth = w
+                    bestAvatar = url
+                }
+            }
+        }
+        return AccountInfo(name = name, handle = handle, avatarUrl = bestAvatar)
+    }
+
+    fun parsePathfinderLibraryV3(root: JSONObject): Pair<List<LibraryItemRef>, List<LibraryItemRef>> {
+        val playlists = mutableListOf<LibraryItemRef>()
+        val albums = mutableListOf<LibraryItemRef>()
+        val seenIds = HashSet<String>()
+
+        val items = root.optJSONObject("data")
+            ?.optJSONObject("me")
+            ?.optJSONObject("libraryV3")
+            ?.optJSONArray("items") ?: return playlists to albums
+
+        for (i in 0 until items.length()) {
+            val wrapper = items.optJSONObject(i) ?: continue
+            val itemObj = wrapper.optJSONObject("item") ?: continue
+            val data = itemObj.optJSONObject("data") ?: continue
+            val typeName = data.optString("__typename").trim()
+            val uri = itemObj.optString("_uri").trim()
+                .ifEmpty { data.optString("uri").trim() }
+            val title = data.optString("name").trim().takeIf { it.isNotEmpty() } ?: continue
+
+            when {
+                typeName == "Playlist" || uri.startsWith("spotify:playlist:") -> {
+                    val id = uri.substringAfter("spotify:playlist:").trim()
+                    if (id.isNotEmpty() && seenIds.add("p:$id")) {
+                        playlists += LibraryItemRef(id = id, title = title, isAlbum = false)
+                    }
+                }
+                typeName == "Album" || uri.startsWith("spotify:album:") -> {
+                    val id = uri.substringAfter("spotify:album:").trim()
+                    if (id.isNotEmpty() && seenIds.add("a:$id")) {
+                        albums += LibraryItemRef(id = id, title = title, isAlbum = true)
+                    }
+                }
+            }
+        }
+        return playlists to albums
+    }
+
+    fun parseWebApiUserPlaylists(root: JSONObject): List<LibraryItemRef> {
+        val out = mutableListOf<LibraryItemRef>()
+        val seenIds = HashSet<String>()
+        val items = root.optJSONArray("items") ?: return out
+        for (i in 0 until items.length()) {
+            val obj = items.optJSONObject(i) ?: continue
+            val id = obj.optString("id").trim().takeIf { it.isNotEmpty() } ?: continue
+            val title = obj.optString("name").trim().takeIf { it.isNotEmpty() } ?: continue
+            if (seenIds.add(id)) {
+                out += LibraryItemRef(id = id, title = title, isAlbum = false)
+            }
+        }
+        return out
+    }
+
+    fun parseWebApiSavedAlbums(root: JSONObject): List<LibraryItemRef> {
+        val out = mutableListOf<LibraryItemRef>()
+        val seenIds = HashSet<String>()
+        val items = root.optJSONArray("items") ?: return out
+        for (i in 0 until items.length()) {
+            val albumObj = items.optJSONObject(i)?.optJSONObject("album") ?: continue
+            val id = albumObj.optString("id").trim().takeIf { it.isNotEmpty() } ?: continue
+            val title = albumObj.optString("name").trim().takeIf { it.isNotEmpty() } ?: continue
+            if (seenIds.add(id)) {
+                out += LibraryItemRef(id = id, title = title, isAlbum = true)
+            }
+        }
+        return out
+    }
+
     private fun formatFollowers(count: Long): String = when {
         count >= 1_000_000L -> "%.1fM followers".format(count / 1_000_000.0)
         count >= 1_000L -> "%.1fK followers".format(count / 1_000.0)

@@ -177,6 +177,20 @@ class SpotifyApiClient(
     }
 
     @Throws(IOException::class)
+    fun getCurrentUserProfile(): JSONObject = getApiJson("$API_BASE/me")
+
+    @Throws(IOException::class)
+    fun getSavedAlbums(limit: Int = 50, offset: Int = 0): JSONObject {
+        val url = "$API_BASE/me/albums".toHttpUrl().newBuilder()
+            .addQueryParameter("market", marketCode())
+            .addQueryParameter("limit", limit.coerceIn(1, 50).toString())
+            .addQueryParameter("offset", offset.coerceAtLeast(0).toString())
+            .build()
+            .toString()
+        return getApiJson(url)
+    }
+
+    @Throws(IOException::class)
     fun getUserPlaylists(limit: Int = 50, offset: Int = 0): JSONObject {
         val url = "$API_BASE/me/playlists".toHttpUrl().newBuilder()
             .addQueryParameter("limit", limit.coerceIn(1, 50).toString())

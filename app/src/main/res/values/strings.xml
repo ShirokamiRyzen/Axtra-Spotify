@@ -24,13 +24,24 @@
     <string name="spotify_lyrics_label">Prefer Spotify synced lyrics when logged in (falls back to LRCLIB)</string>
     <string name="preview_fallback_label">Fallback to 30s Spotify preview if full stream match fails</string>
 
-    <string name="account_section">Spotify Cookie (Optional)</string>
+    <string name="account_section">Spotify Account (Optional)</string>
+    <string name="sign_in_spotify">Sign in with Spotify</string>
+    <string name="or_cookie_login">Or sign in manually with sp_dc Cookie</string>
     <string name="cookie_hint">Paste sp_dc value or full open.spotify.com Cookie header (unlocks Liked Songs, Feed &amp; Spotify synced lyrics)</string>
     <string name="save">Save</string>
     <string name="clear">Clear</string>
-    <string name="cookie_saved">Cookie saved</string>
-    <string name="cookie_saved_incomplete">Cookie saved, but sp_dc was not found (paste sp_dc=... or raw sp_dc token)</string>
-    <string name="cookie_cleared">Cookie cleared</string>
+    <string name="login_with_cookie">Login with Cookie</string>
+    <string name="cancel">Cancel</string>
+    <string name="done">Done</string>
+    <string name="sign_out">Sign out</string>
+    <string name="sync_account">Sync to Axtra</string>
+    <string name="account_avatar_desc">Account profile photo</string>
+    <string name="account_signed_in_subtitle">Signed in with Spotify. Your feed, playlists, and liked songs sync to Axtra.</string>
+    <string name="login_verifying">Verifying cookie with Spotify…</string>
+    <string name="login_missing_cookie">Paste a valid Spotify sp_dc cookie first.</string>
+    <string name="login_incomplete_cookie">sp_dc was not found (paste sp_dc=... or raw sp_dc token).</string>
+    <string name="login_failed">Login failed: sp_dc cookie is invalid or expired.</string>
+    <string name="signed_out">Signed out</string>
 
     <string name="credentials_section">Official API Fallback (Optional)</string>
     <string name="client_id_hint">Spotify Developer Client ID (optional)</string>
@@ -53,4 +64,11 @@
     <string name="run_test">Run Full Diagnostics</string>
     <string name="test_running">Testing Spotify auth, search, stream bridge, lyrics, feed &amp; library…</string>
     <string name="test_idle">Tap to verify Spotify Auth, Search, Audio Stream, Synced Lyrics, Feed, and Axtra Library.</string>
+
+    <string name="updates_section">Plugin Updates</string>
+    <string name="check_updates">Check for Updates</string>
+    <string name="checking_updates">Checking GitHub Releases…</string>
+    <string name="update_download">Update</string>
+    <string name="update_view_release">GitHub</string>
+    <string name="update_later">Later</string>
 </resources>

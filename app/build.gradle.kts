@@ -21,8 +21,8 @@ android {
         applicationId = "io.github.axtraplugins.ryzumi.spotify"
         minSdk = 28
         targetSdk = 37
-        versionCode = 8
-        versionName = "1.1.0"
+        versionCode = 9
+        versionName = "1.2.0"
     }
 
     compileOptions {
