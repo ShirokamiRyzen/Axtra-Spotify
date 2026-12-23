@@ -141,6 +141,13 @@
             android:layout_marginTop="6dp"
             android:text="@string/preview_fallback_label" />
 
+        <CheckBox
+            android:id="@+id/checkbox_pure_spotify_radio"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:text="@string/pure_spotify_radio_label" />
+
         <View
             android:layout_width="match_parent"
             android:layout_height="1dp"

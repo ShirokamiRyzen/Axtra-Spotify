@@ -79,6 +79,7 @@ class SettingsActivity : Activity() {
     private lateinit var offlineCacheCheckBox: CheckBox
     private lateinit var spotifyLyricsCheckBox: CheckBox
     private lateinit var previewFallbackCheckBox: CheckBox
+    private lateinit var pureSpotifyRadioCheckBox: CheckBox
     private lateinit var loggedOutContainer: LinearLayout
     private lateinit var loginSpotifyButton: Button
     private lateinit var cookieInput: EditText
@@ -123,6 +124,7 @@ class SettingsActivity : Activity() {
         offlineCacheCheckBox = findViewById(R.id.checkbox_offline_cache)
         spotifyLyricsCheckBox = findViewById(R.id.checkbox_spotify_lyrics)
         previewFallbackCheckBox = findViewById(R.id.checkbox_preview_fallback)
+        pureSpotifyRadioCheckBox = findViewById(R.id.checkbox_pure_spotify_radio)
         loggedOutContainer = findViewById(R.id.account_logged_out_container)
         loginSpotifyButton = findViewById(R.id.btn_login_spotify)
         cookieInput = findViewById(R.id.input_cookie)
@@ -241,6 +243,10 @@ class SettingsActivity : Activity() {
         previewFallbackCheckBox.setOnCheckedChangeListener { _, isChecked ->
             config.allowPreviewFallback = isChecked
         }
+        pureSpotifyRadioCheckBox.isChecked = config.pureSpotifyRadio
+        pureSpotifyRadioCheckBox.setOnCheckedChangeListener { _, isChecked ->
+            config.pureSpotifyRadio = isChecked
+        }
     }
 
     private fun setupCookieControls() {
@@ -344,6 +350,7 @@ class SettingsActivity : Activity() {
                         override val allowOfflineCache = config.allowOfflineCache
                         override val preferSpotifyLyrics = config.preferSpotifyLyrics
                         override val allowPreviewFallback = config.allowPreviewFallback
+                        override val pureSpotifyRadio = config.pureSpotifyRadio
                         override val cookie: String = rawCookie
                         override val clientId = config.clientId
                         override val clientSecret = config.clientSecret
@@ -767,7 +774,7 @@ class SettingsActivity : Activity() {
         runCatching { packageManager.getPackageInfo(packageName, 0).versionName }
             .getOrNull()
             ?.takeIf { it.isNotBlank() }
-            ?: "1.2.0"
+            ?: "1.3.0"
 
     private fun requestNotificationPermissionIfNeeded() {
         if (Build.VERSION.SDK_INT >= 33 &&

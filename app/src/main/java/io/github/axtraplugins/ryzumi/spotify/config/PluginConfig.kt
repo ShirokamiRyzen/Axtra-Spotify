@@ -27,6 +27,8 @@ interface SpotifyConfig {
         get() = true
     val allowPreviewFallback: Boolean
         get() = false
+    val pureSpotifyRadio: Boolean
+        get() = true
     val cookie: String?
     val clientId: String?
         get() = null
@@ -75,6 +77,12 @@ class PrefsSpotifyConfig(context: Context) : SpotifyConfig {
         get() = prefs.getBoolean(KEY_PREVIEW_FALLBACK, false)
         set(value) {
             prefs.edit().putBoolean(KEY_PREVIEW_FALLBACK, value).apply()
+        }
+
+    override var pureSpotifyRadio: Boolean
+        get() = prefs.getBoolean(KEY_PURE_SPOTIFY_RADIO, true)
+        set(value) {
+            prefs.edit().putBoolean(KEY_PURE_SPOTIFY_RADIO, value).apply()
         }
 
     override var cookie: String?
@@ -225,6 +233,7 @@ class PrefsSpotifyConfig(context: Context) : SpotifyConfig {
             put(KEY_OFFLINE_CACHE, allowOfflineCache)
             put(KEY_PREFER_SPOTIFY_LYRICS, preferSpotifyLyrics)
             put(KEY_PREVIEW_FALLBACK, allowPreviewFallback)
+            put(KEY_PURE_SPOTIFY_RADIO, pureSpotifyRadio)
             prefs.getString(KEY_LANG, null)?.takeIf { it.isNotBlank() }?.let { put(KEY_LANG, it) }
             prefs.getString(KEY_COUNTRY, null)?.takeIf { it.isNotBlank() }?.let { put(KEY_COUNTRY, it) }
         }
@@ -248,6 +257,9 @@ class PrefsSpotifyConfig(context: Context) : SpotifyConfig {
         if (obj.has(KEY_PREVIEW_FALLBACK)) {
             allowPreviewFallback = obj.optBoolean(KEY_PREVIEW_FALLBACK, false)
         }
+        if (obj.has(KEY_PURE_SPOTIFY_RADIO)) {
+            pureSpotifyRadio = obj.optBoolean(KEY_PURE_SPOTIFY_RADIO, true)
+        }
         if (obj.has(KEY_LANG)) {
             languageCode = obj.optString(KEY_LANG, "")
         }
@@ -263,6 +275,7 @@ class PrefsSpotifyConfig(context: Context) : SpotifyConfig {
         private const val KEY_OFFLINE_CACHE = "offline_cache"
         private const val KEY_PREFER_SPOTIFY_LYRICS = "prefer_spotify_lyrics"
         private const val KEY_PREVIEW_FALLBACK = "preview_fallback"
+        private const val KEY_PURE_SPOTIFY_RADIO = "pure_spotify_radio"
         private const val KEY_COOKIE = "cookie"
         private const val KEY_ACCOUNT_NAME = "account_name"
         private const val KEY_ACCOUNT_HANDLE = "account_handle"

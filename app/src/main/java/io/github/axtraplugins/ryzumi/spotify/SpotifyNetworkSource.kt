@@ -286,26 +286,89 @@ class SpotifyNetworkSource(
         val startedAt = System.currentTimeMillis()
         val seedTrack = runCatching { loadTrackExtras(trackId).track }.getOrNull() ?: return@withContext emptyList()
 
-        val primaryTracks = if (!api.shouldUsePathfinder()) {
-            runCatching {
-                val resp = api.getRecommendations(seedTrackId = trackId, limit = 50)
-                SpotifyParsers.parseTrackList(resp, "tracks")
-            }.getOrDefault(emptyList())
-        } else {
-            emptyList()
+        val seenIds = HashSet<String>().apply {
+            add(trackId)
+            add(seedTrack.uri)
+        }
+        val usedSeeds = HashSet<String>().apply { add(trackId) }
+        val usedRadioPlaylists = HashSet<String>()
+        val primaryTracks = mutableListOf<NetTrack>()
+        var uniquePrimaryCount = 0
+
+        fun appendPrimary(tracks: List<NetTrack>): Int {
+            var added = 0
+            for (t in tracks) {
+                primaryTracks.add(t)
+                val id = SpotifyParsers.extractTrackIdFromUri(t.uri) ?: t.uri
+                if (seenIds.add(id)) {
+                    seenIds.add(t.uri)
+                    uniquePrimaryCount++
+                    added++
+                }
+            }
+            return added
         }
 
-        val seedArtistPage = seedTrack.artistId?.let { artId ->
-            if (System.currentTimeMillis() - startedAt < SIMILAR_BUDGET_MS) {
-                runCatching { artist(artId) }.getOrNull()
+        suspend fun fetchSpotifyRadioForSeed(seedId: String): List<NetTrack> {
+            return if (!api.shouldUsePathfinder()) {
+                val resp = api.getRecommendations(seedTrackId = seedId, limit = 100)
+                SpotifyParsers.parseTrackList(resp, "tracks")
             } else {
-                null
+                val radioPlaylistId = api.getTrackRadioPlaylistId(seedId) ?: return emptyList()
+                if (!usedRadioPlaylists.add(radioPlaylistId)) return emptyList()
+                playlist(radioPlaylistId).tracks
             }
+        }
+
+        runCatching { fetchSpotifyRadioForSeed(trackId) }
+            .getOrNull()
+            ?.let(::appendPrimary)
+
+        // Tail-reseed Spotify Song Radio / Recommendations to build a deep overnight queue
+        var reseedCount = 0
+        while (
+            uniquePrimaryCount in 1 until TARGET_SIMILAR_TRACKS &&
+            reseedCount < MAX_RADIO_RESEEDS &&
+            System.currentTimeMillis() - startedAt < SIMILAR_BUDGET_MS
+        ) {
+            var nextSeedId: String? = null
+            for (i in primaryTracks.indices.reversed()) {
+                val candidateId = SpotifyParsers.extractTrackIdFromUri(primaryTracks[i].uri)
+                    ?.takeIf { it.isNotBlank() } ?: continue
+                if (candidateId !in usedSeeds) {
+                    nextSeedId = candidateId
+                    break
+                }
+            }
+            if (nextSeedId == null) break
+            usedSeeds.add(nextSeedId)
+            reseedCount++
+
+            val moreTracks = runCatching { fetchSpotifyRadioForSeed(nextSeedId) }.getOrNull() ?: break
+            val added = appendPrimary(moreTracks)
+            if (added == 0) break
+        }
+
+        val skipRelatedForPureRadio = config.pureSpotifyRadio && uniquePrimaryCount >= MIN_SIMILAR_CANDIDATES
+        val seedArtistPage = if (!skipRelatedForPureRadio && uniquePrimaryCount < TARGET_SIMILAR_TRACKS) {
+            seedTrack.artistId?.let { artId ->
+                if (System.currentTimeMillis() - startedAt < SIMILAR_BUDGET_MS) {
+                    runCatching { artist(artId) }.getOrNull()
+                } else {
+                    null
+                }
+            }
+        } else {
+            null
         }
         val seedArtistTracks = seedArtistPage?.songs.orEmpty()
 
         val relatedArtists = seedArtistPage?.related.orEmpty().take(MAX_RELATED_ARTISTS)
-        val relatedArtistTracks = if (relatedArtists.isNotEmpty() && System.currentTimeMillis() - startedAt < SIMILAR_BUDGET_MS) {
+        val relatedArtistTracks = if (
+            !skipRelatedForPureRadio &&
+            relatedArtists.isNotEmpty() &&
+            System.currentTimeMillis() - startedAt < SIMILAR_BUDGET_MS
+        ) {
             val lists = coroutineScope {
                 relatedArtists.map { rel ->
                     async {
@@ -319,7 +382,7 @@ class SpotifyNetworkSource(
         }
 
         val fallbackTracks = if (
-            primaryTracks.size + relatedArtistTracks.size + seedArtistTracks.size < MIN_SIMILAR_CANDIDATES &&
+            uniquePrimaryCount + relatedArtistTracks.size + seedArtistTracks.size < MIN_SIMILAR_CANDIDATES &&
             System.currentTimeMillis() - startedAt < SIMILAR_BUDGET_MS
         ) {
             val query = seedTrack.artist?.takeIf { it.isNotBlank() } ?: seedTrack.title
@@ -337,6 +400,8 @@ class SpotifyNetworkSource(
             relatedArtistTracks = relatedArtistTracks,
             seedArtistTracks = seedArtistTracks,
             fallbackTracks = fallbackTracks,
+            maxTracks = MAX_SIMILAR_TRACKS,
+            pureMode = config.pureSpotifyRadio,
         )
         result.forEach(::cacheTrack)
         result
@@ -655,10 +720,12 @@ class SpotifyNetworkSource(
         private const val MAX_FEED_TRACKS = 120
         private const val FEED_BUDGET_MS = 18_000L
         private const val MAX_TRACK_CACHE_ENTRIES = 512
-        private const val SIMILAR_BUDGET_MS = 18_000L
-        private const val MAX_RELATED_ARTISTS = 6
+        private const val SIMILAR_BUDGET_MS = 20_000L
+        private const val MAX_RELATED_ARTISTS = 12
         private const val MIN_SIMILAR_CANDIDATES = 15
-        private const val MAX_SIMILAR_TRACKS = 80
+        private const val TARGET_SIMILAR_TRACKS = 200
+        private const val MAX_SIMILAR_TRACKS = 200
+        private const val MAX_RADIO_RESEEDS = 4
         private const val PRIMARY_HEAD_COUNT = 4
         private const val ARTIST_MIN_GAP = 2
         private const val MAX_SEED_ARTIST_IN_TOP_WINDOW = 3
@@ -696,6 +763,7 @@ class SpotifyNetworkSource(
             seedArtistTracks: List<NetTrack>,
             fallbackTracks: List<NetTrack>,
             maxTracks: Int = MAX_SIMILAR_TRACKS,
+            pureMode: Boolean = true,
         ): List<NetTrack> {
             val seedSignature = trackDedupeKey(seedTrack)
             val seedArtist = normalizePrimaryArtist(seedTrack.artist)
@@ -726,6 +794,14 @@ class SpotifyNetworkSource(
             val dedupedRelated = dedupe(relatedArtistTracks)
             val dedupedSeedArtist = dedupe(seedArtistTracks)
             val dedupedFallback = dedupe(fallbackTracks)
+
+            if (pureMode) {
+                return if (dedupedPrimary.size >= MIN_SIMILAR_CANDIDATES) {
+                    dedupedPrimary.take(maxTracks)
+                } else {
+                    (dedupedPrimary + dedupedRelated + dedupedSeedArtist + dedupedFallback).take(maxTracks)
+                }
+            }
 
             val totalCount = dedupedPrimary.size + dedupedRelated.size + dedupedSeedArtist.size + dedupedFallback.size
             val cleanPrimary = filterQueueNoise(dedupedPrimary, seedIsNoise, totalCount)

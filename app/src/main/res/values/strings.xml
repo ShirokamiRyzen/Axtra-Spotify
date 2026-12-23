@@ -23,6 +23,7 @@
     <string name="offline_cache_label">Allow offline cache in Axtra MP (Keep)</string>
     <string name="spotify_lyrics_label">Prefer Spotify synced lyrics when logged in (falls back to LRCLIB)</string>
     <string name="preview_fallback_label">Fallback to 30s Spotify preview if full stream match fails</string>
+    <string name="pure_spotify_radio_label">Pure Spotify radio order (keep exact Spotify Song Radio queue without local reordering)</string>
 
     <string name="account_section">Spotify Account (Optional)</string>
     <string name="sign_in_spotify">Sign in with Spotify</string>

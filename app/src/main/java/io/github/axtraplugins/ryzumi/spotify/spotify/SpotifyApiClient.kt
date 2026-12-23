@@ -139,11 +139,52 @@ class SpotifyApiClient(
     fun getRecommendations(seedTrackId: String, limit: Int = 25): JSONObject {
         val url = "$API_BASE/recommendations".toHttpUrl().newBuilder()
             .addQueryParameter("seed_tracks", seedTrackId)
-            .addQueryParameter("limit", limit.coerceIn(1, 50).toString())
+            .addQueryParameter("limit", limit.coerceIn(1, 100).toString())
             .addQueryParameter("market", marketCode())
             .build()
             .toString()
         return getApiJson(url)
+    }
+
+    /**
+     * Resolves Spotify's native Song Radio playlist ID for a seed track via
+     * `spclient.wg.spotify.com/inspiredby-mix/v2/seed_to_playlist`.
+     */
+    fun getTrackRadioPlaylistId(trackId: String): String? {
+        val token = runCatching { auth.getAccessToken() }.getOrNull() ?: return null
+        if (token.mode == io.github.axtraplugins.ryzumi.spotify.spotify.SpotifyAuthManager.AuthMode.CLIENT_CREDENTIALS) {
+            return null
+        }
+
+        val url = "$SPCLIENT_BASE/inspiredby-mix/v2/seed_to_playlist/spotify:track:$trackId"
+            .toHttpUrl()
+            .newBuilder()
+            .addQueryParameter("response-format", "json")
+            .build()
+
+        val reqBuilder = Request.Builder()
+            .url(url)
+            .header("Authorization", "Bearer ${token.token}")
+            .header("App-Platform", "WebPlayer")
+            .header("Spotify-App-Version", SpotifyAuthManager.WEB_PLAYER_VERSION)
+            .header("User-Agent", SpotifyAuthManager.WEB_USER_AGENT)
+            .header("Accept", "application/json")
+            .header("Origin", "https://open.spotify.com")
+            .header("Referer", "https://open.spotify.com/")
+            .get()
+
+        auth.getClientToken(token.clientId)?.let { ct ->
+            reqBuilder.header("Client-Token", ct)
+        }
+
+        return runCatching {
+            http.newCall(reqBuilder.build()).execute().use { response ->
+                if (!response.isSuccessful) return@use null
+                val raw = response.body?.string().orEmpty()
+                if (raw.isBlank()) return@use null
+                io.github.axtraplugins.ryzumi.spotify.parser.SpotifyParsers.parseSeedToPlaylistId(JSONObject(raw))
+            }
+        }.getOrNull()
     }
 
     @Throws(IOException::class)

@@ -18,6 +18,19 @@ object SpotifyParsers {
     const val SCHEME = SpotifyLinkParser.SCHEME
     private const val SCDN_IMAGE_PREFIX = "https://i.scdn.co/image/"
 
+    fun parseSeedToPlaylistId(json: JSONObject): String? {
+        val items = json.optJSONArray("mediaItems") ?: return null
+        for (i in 0 until items.length()) {
+            val uri = items.optJSONObject(i)?.optString("uri").orEmpty()
+            val prefix = "spotify:playlist:"
+            if (uri.startsWith(prefix)) {
+                val id = uri.removePrefix(prefix).substringBefore(':').trim()
+                if (id.isNotEmpty()) return id
+            }
+        }
+        return null
+    }
+
     /**
      * Builds the Axtra `NetTrack.uri` for a Spotify track.
      *

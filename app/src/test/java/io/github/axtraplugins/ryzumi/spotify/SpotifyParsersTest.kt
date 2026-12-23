@@ -307,6 +307,7 @@ class SpotifyParsersTest {
             relatedArtistTracks = related,
             seedArtistTracks = seedArtistTracks,
             fallbackTracks = fallback,
+            pureMode = false,
         )
 
         assertTrue(queue.none { it.uri.contains("seed_dup") })
@@ -319,5 +320,56 @@ class SpotifyParsersTest {
         for (i in 0 until 6) {
             assertTrue("Adjacent duplicate artist at index $i", queue[i].artist != queue[i + 1].artist)
         }
+    }
+
+    @Test
+    fun buildSimilarQueuePureModePreservesExactSpotifyOrder() {
+        val seed = NetTrack("spotify:large?t=seed1", "Orange", "7!!", 350_000L, null)
+        val primary = (1..16).map { idx ->
+            NetTrack("spotify:p$idx", "Radio Track $idx", if (idx <= 3) "7!!" else "Artist $idx", 210_000L, null)
+        }
+        val related = listOf(NetTrack("spotify:rel1", "Related 1", "Other", 200_000L, null))
+
+        val queue = SpotifyNetworkSource.buildSimilarQueue(
+            seedTrackId = "seed1",
+            seedTrack = seed,
+            primaryTracks = primary,
+            relatedArtistTracks = related,
+            seedArtistTracks = emptyList(),
+            fallbackTracks = emptyList(),
+            pureMode = true,
+        )
+
+        assertEquals(primary.map { it.uri }, queue.map { it.uri })
+
+        val smallPrimary = primary.take(3)
+        val fallbackQueue = SpotifyNetworkSource.buildSimilarQueue(
+            seedTrackId = "seed1",
+            seedTrack = seed,
+            primaryTracks = smallPrimary,
+            relatedArtistTracks = related,
+            seedArtistTracks = emptyList(),
+            fallbackTracks = emptyList(),
+            pureMode = true,
+        )
+        assertEquals(
+            (smallPrimary + related).map { it.uri },
+            fallbackQueue.map { it.uri },
+        )
+    }
+
+    @Test
+    fun parseSeedToPlaylistExtractsRadioPlaylistId() {
+        val json = JSONObject(
+            """
+            {
+              "mediaItems": [
+                { "uri": "spotify:playlist:37i9dQZF1E8AbCdEfGhIjK" }
+              ]
+            }
+            """.trimIndent(),
+        )
+        assertEquals("37i9dQZF1E8AbCdEfGhIjK", SpotifyParsers.parseSeedToPlaylistId(json))
+        assertNull(SpotifyParsers.parseSeedToPlaylistId(JSONObject("{}")))
     }
 }
