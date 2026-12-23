@@ -4,10 +4,20 @@ import frb.axtra.network.NetKind
 import frb.axtra.network.NetResult
 import frb.axtra.network.NetTrack
 import frb.axtra.network.NetUnavailable
+import io.github.axtraplugins.ryzumi.spotify.config.AudioQuality
+import io.github.axtraplugins.ryzumi.spotify.config.SpotifyConfig
+import io.github.axtraplugins.ryzumi.spotify.config.StreamClientPreference
 import io.github.axtraplugins.ryzumi.spotify.parser.SpotifyParsers
 import io.github.axtraplugins.ryzumi.spotify.parser.SpotifyTrackMatcher
 import io.github.axtraplugins.ryzumi.spotify.spotify.SpotifyTotp
+import io.github.axtraplugins.ryzumi.spotify.stream.InnerTubeBridgeClient
 import io.github.axtraplugins.ryzumi.spotify.stream.SpotifyStreamResolver
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -371,5 +381,90 @@ class SpotifyParsersTest {
         )
         assertEquals("37i9dQZF1E8AbCdEfGhIjK", SpotifyParsers.parseSeedToPlaylistId(json))
         assertNull(SpotifyParsers.parseSeedToPlaylistId(JSONObject("{}")))
+    }
+
+    @Test
+    fun innerTubeSearchFallsBackToYoutubeiWhenMusicYoutubeReturns403() {
+        val searchJson = JSONObject(
+            """
+            {
+              "contents": {
+                "tabbedSearchResultsRenderer": {
+                  "tabs": [{
+                    "tabRenderer": {
+                      "content": {
+                        "sectionListRenderer": {
+                          "contents": [{
+                            "musicShelfRenderer": {
+                              "contents": [{
+                                "musicResponsiveListItemRenderer": {
+                                  "playlistItemData": { "videoId": "dQw4w9WgXcQ" },
+                                  "flexColumns": [
+                                    { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Never Gonna Give You Up" }] } } },
+                                    { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Rick Astley" }, { "text": " • " }, { "text": "3:33" }] } } }
+                                  ]
+                                }
+                              }]
+                            }
+                          }]
+                        }
+                      }
+                    }
+                  }]
+                }
+              }
+            }
+            """.trimIndent(),
+        ).toString()
+
+        val fakeHttp = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val req = chain.request()
+                val url = req.url.toString()
+                when {
+                    url.contains("sw.js_data") -> Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(")]}'\n[[null,null,[[[\"\",null,null,null,null,null,null,null,null,null,null,null,null,\"CgtestVisitor\"]]]]]".toResponseBody("application/json".toMediaType()))
+                        .build()
+                    url.startsWith("https://music.youtube.com/youtubei/v1/search") -> Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(403)
+                        .message("Forbidden")
+                        .body("Forbidden".toResponseBody("text/plain".toMediaType()))
+                        .build()
+                    url.startsWith("https://youtubei.googleapis.com/youtubei/v1/search") -> Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(searchJson.toResponseBody("application/json; charset=utf-8".toMediaType()))
+                        .build()
+                    else -> Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(404)
+                        .message("Not Found")
+                        .body("".toResponseBody("text/plain".toMediaType()))
+                        .build()
+                }
+            }
+            .build()
+
+        val cfg = object : SpotifyConfig {
+            override val audioQuality = AudioQuality.AUTO
+            override val streamClient = StreamClientPreference.AUTO
+            override val cookie: String? = null
+            override val languageCode = "en"
+            override val countryCode = "US"
+        }
+        val bridge = InnerTubeBridgeClient(cfg, http = fakeHttp)
+        val candidates = bridge.searchCandidates("Never Gonna Give You Up Rick Astley", videosOnly = false)
+        assertEquals(1, candidates.size)
+        assertEquals("dQw4w9WgXcQ", candidates[0].videoId)
+        assertEquals("Never Gonna Give You Up", candidates[0].title)
     }
 }

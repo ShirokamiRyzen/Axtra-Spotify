@@ -96,6 +96,7 @@ class InnerTubeBridgeClient(
 
     @Throws(IOException::class)
     fun searchCandidates(query: String, videosOnly: Boolean = false): List<SpotifyTrackMatcher.Candidate> {
+        if (cachedCatalogVisitorData.isNullOrBlank()) ensureVisitorData()
         val body = JSONObject().apply {
             put("query", query)
             put("params", if (videosOnly) PARAMS_VIDEOS else PARAMS_SONGS)
@@ -116,6 +117,7 @@ class InnerTubeBridgeClient(
 
     @Throws(IOException::class)
     fun next(videoId: String): JSONObject {
+        if (cachedCatalogVisitorData.isNullOrBlank()) ensureVisitorData()
         val body = JSONObject().apply {
             put("videoId", videoId)
             put("isAudioOnly", true)
@@ -190,6 +192,7 @@ class InnerTubeBridgeClient(
     ): OfficialVideoRef? {
         val query = listOfNotNull(expectedTitle, expectedArtist).joinToString(" ").trim()
         if (query.isEmpty()) return null
+        if (cachedCatalogVisitorData.isNullOrBlank()) ensureVisitorData()
         val body = JSONObject().apply {
             put("query", query)
             put("params", PARAMS_VIDEOS)
@@ -354,7 +357,11 @@ class InnerTubeBridgeClient(
     @Throws(IOException::class)
     private fun post(endpoint: String, profile: ClientProfile, body: JSONObject): JSONObject {
         val isCatalogClient = profile == WEB_REMIX
-        val visitorData = if (isCatalogClient) cachedCatalogVisitorData else cachedAnonymousVisitorData
+        val visitorData = if (isCatalogClient) {
+            cachedCatalogVisitorData ?: cachedAnonymousVisitorData
+        } else {
+            cachedAnonymousVisitorData
+        }
         body.put(
             "context",
             profile.buildContextJson(
@@ -363,7 +370,28 @@ class InnerTubeBridgeClient(
                 visitorData = visitorData,
             ),
         )
-        val url = "${profile.apiBaseUrl}$endpoint?prettyPrint=false"
+        val primaryUrl = "${profile.apiBaseUrl}$endpoint?prettyPrint=false"
+        return try {
+            executePost(primaryUrl, endpoint, profile, body, visitorData, isCatalogClient)
+        } catch (e: IOException) {
+            if (isCatalogClient && profile.apiBaseUrl != API_YOUTUBEI) {
+                val fallbackUrl = "${API_YOUTUBEI}$endpoint?prettyPrint=false"
+                executePost(fallbackUrl, endpoint, profile, body, visitorData, isCatalogClient)
+            } else {
+                throw e
+            }
+        }
+    }
+
+    @Throws(IOException::class)
+    private fun executePost(
+        url: String,
+        endpoint: String,
+        profile: ClientProfile,
+        body: JSONObject,
+        visitorData: String?,
+        isCatalogClient: Boolean,
+    ): JSONObject {
         val reqBuilder = Request.Builder()
             .url(url)
             .header("User-Agent", profile.userAgent)

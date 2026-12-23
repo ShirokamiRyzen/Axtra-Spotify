@@ -5,6 +5,8 @@ import android.app.Activity
 import android.content.Intent
 import android.os.Bundle
 import android.webkit.CookieManager
+import android.webkit.WebChromeClient
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
@@ -40,7 +42,17 @@ class LoginActivity : Activity() {
         webView.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
+            databaseEnabled = true
+            javaScriptCanOpenWindowsAutomatically = true
+            // Strip Android WebView markers (; wv, Version/4.0) so accounts.spotify.com
+            // treats the session like standard Chrome Mobile instead of rejecting it.
+            val defaultUa = WebSettings.getDefaultUserAgent(this@LoginActivity)
+            userAgentString = defaultUa
+                .replace("; wv)", ")")
+                .replace(Regex("""\bVersion/\d+(?:\.\d+)*\s+"""), "")
         }
+
+        webView.webChromeClient = WebChromeClient()
 
         webView.webViewClient = object : WebViewClient() {
             override fun onPageFinished(view: WebView?, url: String?) {

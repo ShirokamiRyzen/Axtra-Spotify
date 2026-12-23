@@ -119,7 +119,7 @@ class SpotifyTotp(
         private const val SECRET_CACHE_TTL_MS = 6 * 60 * 60 * 1000L
         private const val SERVER_TIME_URL = "https://open.spotify.com/api/server-time"
         private const val DEFAULT_SECRETS_URL =
-            "https://raw.githubusercontent.com/Thereallo1026/spotify-secrets/main/secrets/secretBytes.json"
+            "https://raw.githubusercontent.com/xyloflake/spot-secrets-go/main/secrets/secretBytes.json"
         private const val WEB_USER_AGENT =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
 
