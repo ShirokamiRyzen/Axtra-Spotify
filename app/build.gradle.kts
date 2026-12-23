@@ -71,6 +71,7 @@ dependencies {
     implementation(libs.axtra.network)
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.okhttp)
+    implementation(libs.androidx.webkit)
 
     testImplementation(libs.junit)
     testImplementation(libs.org.json)

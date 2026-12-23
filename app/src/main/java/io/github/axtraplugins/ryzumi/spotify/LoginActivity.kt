@@ -6,16 +6,20 @@ import android.content.Intent
 import android.os.Bundle
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
+import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.Toast
+import androidx.webkit.WebSettingsCompat
+import androidx.webkit.WebViewFeature
 import io.github.axtraplugins.ryzumi.spotify.spotify.SpotifyAuthManager
 
 /**
  * In-app Spotify sign-in screen that captures the `sp_dc` session cookie automatically
- * once authentication redirects back to open.spotify.com.
+ * once authentication completes on accounts.spotify.com / open.spotify.com.
  */
 class LoginActivity : Activity() {
     private lateinit var webView: WebView
@@ -42,19 +46,36 @@ class LoginActivity : Activity() {
         webView.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
-            databaseEnabled = true
             javaScriptCanOpenWindowsAutomatically = true
-            // Strip Android WebView markers (; wv, Version/4.0) so accounts.spotify.com
-            // treats the session like standard Chrome Mobile instead of rejecting it.
+            setSupportMultipleWindows(false)
+            loadWithOverviewMode = true
+            useWideViewPort = true
+            mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+            cacheMode = WebSettings.LOAD_DEFAULT
+
+            // Strip Android WebView markers (; wv, Version/x.x) so accounts.spotify.com
+            // treats the session like standard Chrome Mobile.
             val defaultUa = WebSettings.getDefaultUserAgent(this@LoginActivity)
             userAgentString = defaultUa
                 .replace("; wv)", ")")
                 .replace(Regex("""\bVersion/\d+(?:\.\d+)*\s+"""), "")
         }
 
+        // Suppress the X-Requested-With package header that causes Spotify / reCAPTCHA Enterprise
+        // to reject embedded Android WebViews with "Oops! Something went wrong".
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.REQUESTED_WITH_HEADER_ALLOW_LIST)) {
+            WebSettingsCompat.setRequestedWithHeaderOriginAllowList(webView.settings, emptySet())
+        }
+
         webView.webChromeClient = WebChromeClient()
 
         webView.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                val scheme = request?.url?.scheme?.lowercase() ?: return false
+                // Stay inside WebView for http/https; block spotify:// or intent:// hijacks
+                return scheme != "http" && scheme != "https"
+            }
+
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 tryExtractAndFinish(url, explicitTap = false)
@@ -66,19 +87,34 @@ class LoginActivity : Activity() {
             }
         }
 
-        webView.loadUrl(LOGIN_URL)
+        // Clear any stale/poisoned login cookies & storage before starting a fresh sign-in
+        WebStorage.getInstance().deleteAllData()
+        webView.clearCache(true)
+        cookieManager.removeAllCookies {
+            cookieManager.flush()
+            if (!isFinishing && !isDestroyed) {
+                webView.loadUrl(LOGIN_URL)
+            }
+        }
     }
 
     private fun tryExtractAndFinish(url: String?, explicitTap: Boolean) {
         if (completed) return
-        if (!explicitTap && (url == null || !url.startsWith(SPOTIFY_ORIGIN))) {
+        val isPostLoginUrl = url != null && (
+            url.startsWith(SPOTIFY_ORIGIN) ||
+                url.startsWith("https://accounts.spotify.com/en/status") ||
+                url.startsWith("https://accounts.spotify.com/status")
+            )
+        if (!explicitTap && !isPostLoginUrl) {
             return
         }
 
         val cookieManager = CookieManager.getInstance()
         cookieManager.flush()
-        val raw = cookieManager.getCookie(SPOTIFY_ORIGIN).orEmpty()
-        val cleaned = SpotifyAuthManager.sanitizeCookieHeader(raw)
+        val combined = listOf(SPOTIFY_ORIGIN, ACCOUNTS_ORIGIN, ROOT_ORIGIN)
+            .mapNotNull { origin -> cookieManager.getCookie(origin)?.takeIf { it.isNotBlank() } }
+            .joinToString("; ")
+        val cleaned = SpotifyAuthManager.sanitizeCookieHeader(combined)
 
         if (SpotifyAuthManager.extractSpDcCookie(cleaned) != null) {
             completed = true
@@ -90,6 +126,7 @@ class LoginActivity : Activity() {
     }
 
     @Suppress("DEPRECATION")
+    @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         if (webView.canGoBack()) {
             webView.goBack()
@@ -107,7 +144,9 @@ class LoginActivity : Activity() {
     companion object {
         const val EXTRA_COOKIE = "extra_cookie"
         private const val SPOTIFY_ORIGIN = "https://open.spotify.com"
+        private const val ACCOUNTS_ORIGIN = "https://accounts.spotify.com"
+        private const val ROOT_ORIGIN = "https://spotify.com"
         private const val LOGIN_URL =
-            "https://accounts.spotify.com/login?continue=https%3A%2F%2Fopen.spotify.com%2F"
+            "https://accounts.spotify.com/en/login?continue=https%3A%2F%2Fopen.spotify.com%2F"
     }
 }
