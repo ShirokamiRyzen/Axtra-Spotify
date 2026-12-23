@@ -343,4 +343,45 @@ class SpotifyTrackMatcherTest {
         )
         assertNull(wrongOnly)
     }
+
+    @Test
+    fun matchesWebHtmlUploadTitlesWithArtistAndUnbracketedSuffix() {
+        val komangMatch = SpotifyTrackMatcher.selectBestMatch(
+            targetTitle = "Komang",
+            targetArtist = "Raim Laode",
+            targetAlbum = null,
+            targetDurationMs = 222_000L,
+            candidates = listOf(
+                SpotifyTrackMatcher.Candidate(
+                    videoId = "fKRtnMYMW08",
+                    title = "KOMANG - RAIM LAODE LYRIC OFFICIAL",
+                    artist = "Raim Laode",
+                    album = null,
+                    durationMs = 239_000L,
+                    isOfficialSong = false,
+                ),
+            ),
+        )
+        assertNotNull(komangMatch)
+        assertEquals("fKRtnMYMW08", komangMatch!!.videoId)
+
+        val weekndMatch = SpotifyTrackMatcher.selectBestMatch(
+            targetTitle = "Blinding Lights",
+            targetArtist = "The Weeknd",
+            targetAlbum = "After Hours",
+            targetDurationMs = 200_040L,
+            candidates = listOf(
+                SpotifyTrackMatcher.Candidate(
+                    videoId = "fHI8X4OXluQ",
+                    title = "The Weeknd - Blinding Lights (Official Audio)",
+                    artist = "The Weeknd",
+                    album = null,
+                    durationMs = 204_000L,
+                    isOfficialSong = true,
+                ),
+            ),
+        )
+        assertNotNull(weekndMatch)
+        assertEquals("fHI8X4OXluQ", weekndMatch!!.videoId)
+    }
 }

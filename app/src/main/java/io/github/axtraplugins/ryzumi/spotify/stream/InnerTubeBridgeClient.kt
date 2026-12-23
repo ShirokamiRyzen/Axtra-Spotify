@@ -10,6 +10,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import java.net.URLDecoder
+import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
 /**
@@ -59,19 +60,36 @@ class InnerTubeBridgeClient(
     @Volatile
     private var cachedAnonymousVisitorData: String? = null
 
+    @Volatile
+    private var visitorDataFetchedAtMs: Long = 0L
+
+    @Volatile
+    private var webRemixBlockedUntilMs: Long = 0L
+
     fun clearSession() {
         cachedCatalogVisitorData = null
         cachedAnonymousVisitorData = null
+        visitorDataFetchedAtMs = 0L
+        webRemixBlockedUntilMs = 0L
     }
 
     fun resetVisitorData() {
         cachedAnonymousVisitorData = null
+        visitorDataFetchedAtMs = 0L
     }
 
     fun ensureVisitorData(): String? {
-        cachedAnonymousVisitorData?.takeIf { it.isNotBlank() }?.let { return it }
+        val existing = cachedAnonymousVisitorData
+        if (!existing.isNullOrBlank() && System.currentTimeMillis() - visitorDataFetchedAtMs < VISITOR_DATA_TTL_MS) {
+            return existing
+        }
+        return fetchVisitorDataFromUrl("https://music.youtube.com/sw.js_data")
+            ?: fetchVisitorDataFromUrl("https://www.youtube.com/sw.js_data")
+    }
+
+    private fun fetchVisitorDataFromUrl(url: String): String? {
         val request = Request.Builder()
-            .url("https://music.youtube.com/sw.js_data")
+            .url(url)
             .header("User-Agent", WEB_REMIX.userAgent)
             .header("Accept-Language", "${config.languageCode},en;q=0.9")
             .get()
@@ -88,7 +106,10 @@ class InnerTubeBridgeClient(
                     ?.optString(13)
                     ?.takeIf { it.isNotBlank() }
                 val vd = rawVd?.let { runCatching { URLDecoder.decode(it, "UTF-8") }.getOrDefault(it) }
-                if (vd != null) cachedAnonymousVisitorData = vd
+                if (vd != null) {
+                    cachedAnonymousVisitorData = vd
+                    visitorDataFetchedAtMs = System.currentTimeMillis()
+                }
                 vd
             }
         }.getOrNull()
@@ -96,13 +117,157 @@ class InnerTubeBridgeClient(
 
     @Throws(IOException::class)
     fun searchCandidates(query: String, videosOnly: Boolean = false): List<SpotifyTrackMatcher.Candidate> {
-        if (cachedCatalogVisitorData.isNullOrBlank()) ensureVisitorData()
-        val body = JSONObject().apply {
-            put("query", query)
-            put("params", if (videosOnly) PARAMS_VIDEOS else PARAMS_SONGS)
+        val now = System.currentTimeMillis()
+        if (now >= webRemixBlockedUntilMs) {
+            if (cachedCatalogVisitorData.isNullOrBlank()) ensureVisitorData()
+            val body = JSONObject().apply {
+                put("query", query)
+                put("params", if (videosOnly) PARAMS_VIDEOS else PARAMS_SONGS)
+            }
+            val innerTubeCandidates = try {
+                val response = post("search", WEB_REMIX, body)
+                parseSearchCandidates(response, isOfficialSong = !videosOnly)
+            } catch (e: IOException) {
+                val msg = e.message.orEmpty()
+                if (msg.contains("HTTP 403") || msg.contains("HTTP 429")) {
+                    webRemixBlockedUntilMs = System.currentTimeMillis() + WEB_REMIX_BACKOFF_MS
+                }
+                emptyList()
+            }
+            if (innerTubeCandidates.isNotEmpty()) {
+                return innerTubeCandidates
+            }
         }
-        val response = post("search", WEB_REMIX, body)
-        return parseSearchCandidates(response, isOfficialSong = !videosOnly)
+        return searchWebHtml(query, preferAudio = !videosOnly)
+    }
+
+    internal fun searchWebHtml(query: String, preferAudio: Boolean): List<SpotifyTrackMatcher.Candidate> {
+        val encoded = runCatching { URLEncoder.encode(query, "UTF-8") }.getOrNull() ?: return emptyList()
+        val req = Request.Builder()
+            .url("https://www.youtube.com/results?search_query=$encoded")
+            .header("User-Agent", WEB_CHROME_USER_AGENT)
+            .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+            .header("Accept-Language", "${config.languageCode},en;q=0.9")
+            .header("Cookie", "CONSENT=YES+cb")
+            .get()
+            .build()
+        val html = runCatching {
+            http.newCall(req).execute().use { response ->
+                if (!response.isSuccessful) null else response.body?.string()
+            }
+        }.getOrNull() ?: return emptyList()
+        val initialData = extractYtInitialDataJson(html) ?: return emptyList()
+        val candidates = parseWebHtmlSearchCandidates(initialData)
+        return if (preferAudio) {
+            candidates.sortedByDescending { it.isOfficialSong }
+        } else {
+            candidates
+        }
+    }
+
+    internal fun extractYtInitialDataJson(html: String): JSONObject? {
+        for (marker in YT_INITIAL_DATA_MARKERS) {
+            val idx = html.indexOf(marker)
+            if (idx < 0) continue
+            val jsonStart = html.indexOf('{', idx + marker.length - 1)
+            if (jsonStart < 0) continue
+            val scriptEnd = html.indexOf("</script>", jsonStart)
+            val endSearchLimit = if (scriptEnd > jsonStart) scriptEnd else html.length
+            val rawSlice = html.substring(jsonStart, endSearchLimit).trimEnd()
+            val cleanSlice = rawSlice.removeSuffix(";").trimEnd()
+            runCatching { return JSONObject(cleanSlice) }
+
+            // Fallback: balanced-brace scan in case trailing JS statements exist before </script>
+            var depth = 0
+            var inString = false
+            var escaped = false
+            for (i in jsonStart until endSearchLimit) {
+                val ch = html[i]
+                if (escaped) {
+                    escaped = false
+                    continue
+                }
+                if (inString) {
+                    if (ch == '\\') escaped = true else if (ch == '"') inString = false
+                    continue
+                }
+                when (ch) {
+                    '"' -> inString = true
+                    '{' -> depth++
+                    '}' -> {
+                        depth--
+                        if (depth == 0) {
+                            val candidate = html.substring(jsonStart, i + 1)
+                            return runCatching { JSONObject(candidate) }.getOrNull()
+                        }
+                    }
+                }
+            }
+        }
+        return null
+    }
+
+    internal fun parseWebHtmlSearchCandidates(root: JSONObject): List<SpotifyTrackMatcher.Candidate> {
+        val out = mutableListOf<SpotifyTrackMatcher.Candidate>()
+        val sections = root.optJSONObject("contents")
+            ?.optJSONObject("twoColumnSearchResultsRenderer")
+            ?.optJSONObject("primaryContents")
+            ?.optJSONObject("sectionListRenderer")
+            ?.optJSONArray("contents") ?: return out
+
+        for (s in 0 until sections.length()) {
+            val items = sections.optJSONObject(s)
+                ?.optJSONObject("itemSectionRenderer")
+                ?.optJSONArray("contents") ?: continue
+            for (i in 0 until items.length()) {
+                val vr = items.optJSONObject(i)?.optJSONObject("videoRenderer") ?: continue
+                val videoId = vr.optString("videoId").takeIf { it.isNotBlank() } ?: continue
+                val title = extractRunsOrSimpleText(vr.optJSONObject("title")) ?: continue
+
+                val lengthObj = vr.optJSONObject("lengthText")
+                val durationText = extractRunsOrSimpleText(lengthObj).orEmpty()
+                val durationMs = parseDurationMs(durationText)
+                if (lengthObj == null && isLiveStreamVideoRenderer(vr)) continue
+
+                val artist = extractRunsOrSimpleText(vr.optJSONObject("ownerText"))
+                    ?: extractRunsOrSimpleText(vr.optJSONObject("longBylineText"))
+                val isTopicChannel = artist?.trim()?.endsWith("- Topic", ignoreCase = true) == true
+                val isOfficialAudio = title.contains("Official Audio", ignoreCase = true)
+
+                out += SpotifyTrackMatcher.Candidate(
+                    videoId = videoId,
+                    title = title,
+                    artist = artist,
+                    album = null,
+                    durationMs = durationMs,
+                    isOfficialSong = isTopicChannel || isOfficialAudio,
+                )
+            }
+        }
+        return out
+    }
+
+    private fun extractRunsOrSimpleText(obj: JSONObject?): String? {
+        if (obj == null) return null
+        obj.optString("simpleText").takeIf { it.isNotBlank() }?.let { return it.trim() }
+        val runs = obj.optJSONArray("runs") ?: return null
+        val sb = StringBuilder()
+        for (i in 0 until runs.length()) {
+            sb.append(runs.optJSONObject(i)?.optString("text").orEmpty())
+        }
+        return sb.toString().trim().takeIf { it.isNotEmpty() }
+    }
+
+    private fun isLiveStreamVideoRenderer(vr: JSONObject): Boolean {
+        val badges = vr.optJSONArray("badges") ?: return false
+        for (i in 0 until badges.length()) {
+            val label = badges.optJSONObject(i)
+                ?.optJSONObject("metadataBadgeRenderer")
+                ?.optString("label")
+                .orEmpty()
+            if (label.equals("LIVE", ignoreCase = true)) return true
+        }
+        return false
     }
 
     @Throws(IOException::class)
@@ -328,9 +493,21 @@ class InnerTubeBridgeClient(
             contentLength in 1L..UNCHECKED_PREFIX_BYTES -> contentLength - 1L
             else -> UNCHECKED_PREFIX_BYTES
         }
+        val code = executeRangeProbe(url, "bytes=$probeOffset-$probeOffset", headers)
+        if (code == 416 && probeOffset > 0L) {
+            return executeRangeProbe(url, "bytes=0-1023", headers)
+        }
+        return code
+    }
+
+    private fun executeRangeProbe(
+        url: String,
+        rangeHeader: String,
+        headers: Map<String, String>,
+    ): Int {
         val reqBuilder = Request.Builder()
             .url(url)
-            .header("Range", "bytes=$probeOffset-$probeOffset")
+            .header("Range", rangeHeader)
             .get()
         for ((k, v) in headers) reqBuilder.header(k, v)
         return try {
@@ -619,6 +796,14 @@ class InnerTubeBridgeClient(
         private const val API_YOUTUBEI = "https://youtubei.googleapis.com/youtubei/v1/"
         private const val API_WWW = "https://www.youtube.com/youtubei/v1/"
         private const val UNCHECKED_PREFIX_BYTES = 1_000_000L
+        private const val VISITOR_DATA_TTL_MS = 12 * 3_600_000L
+        private const val WEB_REMIX_BACKOFF_MS = 5 * 60 * 1000L
+        private const val WEB_CHROME_USER_AGENT =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
+        private val YT_INITIAL_DATA_MARKERS = listOf(
+            "var ytInitialData = {",
+            "window[\"ytInitialData\"] = {",
+        )
         private const val PARAMS_SONGS = "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D"
         private const val PARAMS_VIDEOS = "EgWKAQIQAWoKEAkQChAFEAMQBA%3D%3D"
         private const val MUSIC_VIDEO_TYPE_ATV = "MUSIC_VIDEO_TYPE_ATV"
@@ -664,14 +849,27 @@ class InnerTubeBridgeClient(
         )
 
         val VISIONOS = ClientProfile(
-            key = "VISIONOS@0.1",
+            key = "VISIONOS@1.03",
             clientName = "VISIONOS",
-            clientVersion = "0.1",
+            clientVersion = "1.03",
             clientId = "101",
-            userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15",
+            userAgent = "com.google.visionosyoutube/1.03 (RealityDevice17,1; U; CPU visionOS 26_6_1 like Mac OS X; en_US) gzip",
             apiBaseUrl = API_YOUTUBEI,
             osName = "visionOS",
-            osVersion = "1.3.21O771",
+            osVersion = "26.6.1",
+            deviceMake = "Apple",
+            deviceModel = "RealityDevice17,1",
+        )
+
+        val VISIONOS_1_02 = ClientProfile(
+            key = "VISIONOS@1.02",
+            clientName = "VISIONOS",
+            clientVersion = "1.02",
+            clientId = "101",
+            userAgent = "com.google.visionosyoutube/1.02 (RealityDevice14,1; U; CPU visionOS 26_6_1 like Mac OS X; en_US) gzip",
+            apiBaseUrl = API_YOUTUBEI,
+            osName = "visionOS",
+            osVersion = "26.6.1",
             deviceMake = "Apple",
             deviceModel = "RealityDevice14,1",
         )
@@ -744,11 +942,11 @@ class InnerTubeBridgeClient(
 
         val DEFAULT_STREAM_CLIENTS: List<ClientProfile> = listOf(
             VISIONOS,
-            ANDROID_VR_1_65_10,
+            VISIONOS_1_02,
             ANDROID_VR_1_61_48,
-            IOS,
             ANDROID_VR_NO_AUTH,
-            TVHTML5_SIMPLY,
+            IOS,
+            ANDROID_VR_1_65_10,
         )
 
         fun defaultApiClient(): OkHttpClient = OkHttpClient.Builder()

@@ -42,8 +42,24 @@ object SpotifyTrackMatcher {
         targetAlbum: String?,
         targetDurationMs: Long,
         candidates: List<Candidate>,
-    ): ScoredCandidate? {
-        if (candidates.isEmpty()) return null
+    ): ScoredCandidate? = selectTopMatchesWithScore(
+        targetTitle = targetTitle,
+        targetArtist = targetArtist,
+        targetAlbum = targetAlbum,
+        targetDurationMs = targetDurationMs,
+        candidates = candidates,
+        maxResults = 1,
+    ).firstOrNull()
+
+    fun selectTopMatchesWithScore(
+        targetTitle: String,
+        targetArtist: String?,
+        targetAlbum: String?,
+        targetDurationMs: Long,
+        candidates: List<Candidate>,
+        maxResults: Int = 3,
+    ): List<ScoredCandidate> {
+        if (candidates.isEmpty() || maxResults <= 0) return emptyList()
         return candidates
             .mapIndexedNotNull { index, candidate ->
                 val s = scoreIfAcceptable(
@@ -56,7 +72,9 @@ object SpotifyTrackMatcher {
                 )
                 if (s != null && s >= MIN_ACCEPTABLE_SCORE) ScoredCandidate(candidate, s) else null
             }
-            .maxByOrNull { it.score }
+            .sortedByDescending { it.score }
+            .distinctBy { it.candidate.videoId }
+            .take(maxResults)
     }
 
     internal fun score(
@@ -278,8 +296,8 @@ object SpotifyTrackMatcher {
         if (stripped.isNotEmpty() && stripped != normCandTitle) add(stripped)
 
         // YouTube Music frequently formats non-Latin songs as "<Original> - <English/Romaji>"
-        // (e.g. "オレンジ - Orange", "愛の言葉 - Ai no kotoba"). Extract the non-Latin and Latin
-        // halves as variants when the two halves are in different scripts.
+        // (e.g. "オレンジ - Orange", "愛の言葉 - Ai no kotoba"), and YouTube web results format
+        // songs as "<Artist> - <Title>" or "<Title> - <Artist> LYRIC OFFICIAL".
         val dashParts = DUAL_SCRIPT_SPLIT_REGEX.split(rawTitle).map { it.trim() }.filter { it.isNotEmpty() }
         if (dashParts.size == 2) {
             val left = normalizeTitle(dashParts[0])
@@ -289,6 +307,14 @@ object SpotifyTrackMatcher {
             if (leftNonLatin != rightNonLatin) {
                 if (left.isNotEmpty()) add(left)
                 if (right.isNotEmpty()) add(right)
+            }
+            if (normTargetArtists.isNotEmpty()) {
+                val leftArtist = normalizeArtist(left)
+                val rightArtist = normalizeArtist(right)
+                val leftMatchesArtist = normTargetArtists.any { a -> a.isNotBlank() && artistMatches(leftArtist, a) }
+                val rightMatchesArtist = normTargetArtists.any { a -> a.isNotBlank() && artistMatches(rightArtist, a) }
+                if (leftMatchesArtist && right.isNotEmpty()) add(right)
+                if (rightMatchesArtist && left.isNotEmpty()) add(left)
             }
         }
     }.distinct()
@@ -313,6 +339,7 @@ object SpotifyTrackMatcher {
         .replace(BRACKET_NOISE_REGEX, " ")
         .replace(DASH_NOISE_SUFFIX_REGEX, " ")
         .replace(TRAILING_FEAT_REGEX, " ")
+        .replace(TRAILING_UNBRACKETED_NOISE_REGEX, " ")
         .replace(APOSTROPHE_REGEX, "")
         .replace(NON_ALNUM_REGEX, " ")
         .replace(MULTI_SPACE_REGEX, " ")
@@ -429,7 +456,11 @@ object SpotifyTrackMatcher {
         RegexOption.IGNORE_CASE,
     )
     private val BRACKET_NOISE_REGEX = Regex(
-        """[\(\[]\s*(?:official\s*(?:audio|video|music\s*video|lyric\s*video|visualizer)|lyrics?|hd|4k|(?:\d{4}\s*)?remaster(?:ed)?(?:\s*\d{4})?|audio|explicit|clean|radio\s*edit|single\s*version|album\s*version|bonus\s*track|mono|stereo|visualizer|from\s+["“].*?["”]|original\s+motion\s+picture\s+soundtrack)\s*[\)\]]""",
+        """[\(\[]\s*(?:official\s*(?:audio|video|music\s*video|lyric\s*video|lyrics?|visualizer)?|lyric\s*video|lyrics?|hd|4k|(?:\d{4}\s*)?remaster(?:ed)?(?:\s*\d{4})?|audio|video|mv|m/v|official|explicit|clean|radio\s*edit|single\s*version|album\s*version|bonus\s*track|mono|stereo|visualizer|from\s+["“].*?["”]|from\s+[^\)\]]+|ost\b[^\)\]]*|original\s+(?:motion\s+picture\s+)?soundtrack[^\)\]]*)\s*[\)\]]""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val TRAILING_UNBRACKETED_NOISE_REGEX = Regex(
+        """(?:\s+|[-–—|]\s*)(?:official\s*(?:music\s*video|lyric\s*video|lyrics?|audio|video)|lyric\s*official|lyrics?\s*video|lyric\s*video|lyrics|m/v|mv)\s*$""",
         RegexOption.IGNORE_CASE,
     )
     private val DASH_NOISE_SUFFIX_REGEX = Regex(

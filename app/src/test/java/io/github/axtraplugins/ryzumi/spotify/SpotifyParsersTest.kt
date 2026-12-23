@@ -467,4 +467,254 @@ class SpotifyParsersTest {
         assertEquals("dQw4w9WgXcQ", candidates[0].videoId)
         assertEquals("Never Gonna Give You Up", candidates[0].title)
     }
+
+    @Test
+    fun innerTubeSearchFallsBackToWebHtmlWhenInnerTubeReturns403() {
+        val htmlWithInitialData = """
+            <html><head></head><body><script>var ytInitialData = {
+              "contents": {
+                "twoColumnSearchResultsRenderer": {
+                  "primaryContents": {
+                    "sectionListRenderer": {
+                      "contents": [{
+                        "itemSectionRenderer": {
+                          "contents": [
+                            {
+                              "videoRenderer": {
+                                "videoId": "fHI8X4OXluQ",
+                                "title": { "runs": [{ "text": "The Weeknd - Blinding Lights (Official Audio)" }] },
+                                "ownerText": { "runs": [{ "text": "The Weeknd" }] },
+                                "lengthText": { "simpleText": "3:24" }
+                              }
+                            },
+                            {
+                              "videoRenderer": {
+                                "videoId": "topicVid1",
+                                "title": { "runs": [{ "text": "Blinding Lights" }] },
+                                "ownerText": { "runs": [{ "text": "The Weeknd - Topic" }] },
+                                "lengthText": { "simpleText": "3:20" }
+                              }
+                            }
+                          ]
+                        }
+                      }]
+                    }
+                  }
+                }
+              }
+            };</script></body></html>
+        """.trimIndent()
+
+        val fakeHttp = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val req = chain.request()
+                val url = req.url.toString()
+                when {
+                    url.contains("sw.js_data") -> Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(")]}'\n[[null,null,[[[\"\",null,null,null,null,null,null,null,null,null,null,null,null,\"CgtestVisitor\"]]]]]".toResponseBody("application/json".toMediaType()))
+                        .build()
+                    url.contains("/youtubei/v1/search") -> Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(403)
+                        .message("Forbidden")
+                        .body("Forbidden".toResponseBody("text/plain".toMediaType()))
+                        .build()
+                    url.startsWith("https://www.youtube.com/results") -> Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(htmlWithInitialData.toResponseBody("text/html; charset=utf-8".toMediaType()))
+                        .build()
+                    else -> Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(404)
+                        .message("Not Found")
+                        .body("".toResponseBody("text/plain".toMediaType()))
+                        .build()
+                }
+            }
+            .build()
+
+        val cfg = object : SpotifyConfig {
+            override val audioQuality = AudioQuality.AUTO
+            override val streamClient = StreamClientPreference.AUTO
+            override val cookie: String? = null
+            override val languageCode = "en"
+            override val countryCode = "US"
+        }
+        val bridge = InnerTubeBridgeClient(cfg, http = fakeHttp)
+        val candidates = bridge.searchCandidates("Blinding Lights The Weeknd", videosOnly = false)
+        assertEquals(2, candidates.size)
+        assertTrue(candidates.all { it.isOfficialSong })
+        assertEquals("fHI8X4OXluQ", candidates[0].videoId)
+        assertEquals("topicVid1", candidates[1].videoId)
+    }
+
+    @Test
+    fun probeRangeRetriesFromStartOnHttp416() {
+        val requestedRanges = mutableListOf<String>()
+        val fakeProbeHttp = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val req = chain.request()
+                val range = req.header("Range").orEmpty()
+                requestedRanges += range
+                val code = if (range == "bytes=1000000-1000000") 416 else 206
+                Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(code)
+                    .message(if (code == 206) "Partial Content" else "Range Not Satisfiable")
+                    .body("".toResponseBody("application/octet-stream".toMediaType()))
+                    .build()
+            }
+            .build()
+
+        val cfg = object : SpotifyConfig {
+            override val audioQuality = AudioQuality.AUTO
+            override val streamClient = StreamClientPreference.AUTO
+            override val cookie: String? = null
+            override val languageCode = "en"
+            override val countryCode = "US"
+        }
+        val bridge = InnerTubeBridgeClient(cfg, plainProbeHttp = fakeProbeHttp)
+        val status = bridge.probeRange("https://cdn.example.com/audio.m4a", contentLength = -1L)
+        assertEquals(206, status)
+        assertEquals(listOf("bytes=1000000-1000000", "bytes=0-1023"), requestedRanges)
+    }
+
+    @Test
+    fun resolveAudioRetriesNextMatchedCandidateWhenFirstIsUnplayable() {
+        val searchJson = JSONObject(
+            """
+            {
+              "contents": {
+                "tabbedSearchResultsRenderer": {
+                  "tabs": [{
+                    "tabRenderer": {
+                      "content": {
+                        "sectionListRenderer": {
+                          "contents": [{
+                            "musicShelfRenderer": {
+                              "contents": [
+                                {
+                                  "musicResponsiveListItemRenderer": {
+                                    "playlistItemData": { "videoId": "badVideo1" },
+                                    "flexColumns": [
+                                      { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Blinding Lights" }] } } },
+                                      { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "The Weeknd" }, { "text": " • " }, { "text": "3:20" }] } } }
+                                    ]
+                                  }
+                                },
+                                {
+                                  "musicResponsiveListItemRenderer": {
+                                    "playlistItemData": { "videoId": "goodVideo2" },
+                                    "flexColumns": [
+                                      { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Blinding Lights" }] } } },
+                                      { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "The Weeknd" }, { "text": " • " }, { "text": "3:21" }] } } }
+                                    ]
+                                  }
+                                }
+                              ]
+                            }
+                          }]
+                        }
+                      }
+                    }
+                  }]
+                }
+              }
+            }
+            """.trimIndent(),
+        ).toString()
+
+        val fakeHttp = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val req = chain.request()
+                val url = req.url.toString()
+                when {
+                    url.contains("sw.js_data") -> Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(")]}'\n[[null,null,[[[\"\",null,null,null,null,null,null,null,null,null,null,null,null,\"CgtestVisitor\"]]]]]".toResponseBody("application/json".toMediaType()))
+                        .build()
+                    url.contains("/youtubei/v1/search") -> Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(searchJson.toResponseBody("application/json".toMediaType()))
+                        .build()
+                    url.contains("/youtubei/v1/player") -> {
+                        val bodyBuffer = okio.Buffer()
+                        req.body?.writeTo(bodyBuffer)
+                        val bodyStr = bodyBuffer.readUtf8()
+                        val respBody = if (bodyStr.contains("badVideo1")) {
+                            """{"playabilityStatus":{"status":"UNPLAYABLE","reason":"Video unavailable"}}"""
+                        } else {
+                            """
+                            {
+                              "playabilityStatus":{"status":"OK"},
+                              "videoDetails":{"lengthSeconds":"201"},
+                              "streamingData":{
+                                "expiresInSeconds":"21540",
+                                "adaptiveFormats":[
+                                  {"itag":251,"mimeType":"audio/webm; codecs=\"opus\"","bitrate":140000,"contentLength":"3200000","url":"https://cdn.example.com/good2.webm"}
+                                ]
+                              }
+                            }
+                            """.trimIndent()
+                        }
+                        Response.Builder()
+                            .request(req)
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(200)
+                            .message("OK")
+                            .body(respBody.toResponseBody("application/json".toMediaType()))
+                            .build()
+                    }
+                    else -> Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(404)
+                        .message("Not Found")
+                        .body("".toResponseBody("text/plain".toMediaType()))
+                        .build()
+                }
+            }
+            .build()
+
+        val fakeProbe = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(206)
+                    .message("Partial Content")
+                    .body("x".toResponseBody("audio/webm".toMediaType()))
+                    .build()
+            }
+            .build()
+
+        val cfg = object : SpotifyConfig {
+            override val audioQuality = AudioQuality.AUTO
+            override val streamClient = StreamClientPreference.AUTO
+            override val cookie: String? = null
+            override val languageCode = "en"
+            override val countryCode = "US"
+        }
+        val bridge = InnerTubeBridgeClient(cfg, http = fakeHttp, plainProbeHttp = fakeProbe)
+        val resolver = SpotifyStreamResolver(bridge, cfg)
+        val track = NetTrack("spotify:t1", "Blinding Lights", "The Weeknd", 200_000L, null)
+        val stream = resolver.resolveAudio("t1", track)
+        assertEquals("https://cdn.example.com/good2.webm", stream.uri)
+    }
 }

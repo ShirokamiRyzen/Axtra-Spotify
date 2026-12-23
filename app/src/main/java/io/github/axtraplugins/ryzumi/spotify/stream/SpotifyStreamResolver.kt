@@ -34,6 +34,7 @@ class SpotifyStreamResolver(
         val bitrate: Int,
         val contentLength: Long,
         val approxDurationMs: Long?,
+        val isDrc: Boolean = false,
     )
 
     internal data class VideoFormatCandidate(
@@ -86,22 +87,37 @@ class SpotifyStreamResolver(
         val cacheKey = "$trackId:${quality.name}:${cachePolicy.name}"
         getCached(cacheKey)?.let { return it }
 
-        val videoId = findMatchingVideoId(trackId, track, isrc)
-        if (videoId != null) {
+        var lastError: IOException? = null
+        val cachedVideoId = trackToVideoIdCache[trackId]
+        if (cachedVideoId != null) {
             try {
-                val stream = resolveAudioForVideoId(videoId, quality, cachePolicy)
+                val stream = resolveAudioForVideoId(cachedVideoId, quality, cachePolicy)
                 putCached(cacheKey, stream, stream.expiresInSec)
                 return stream
             } catch (e: IOException) {
-                if (config.allowPreviewFallback && !previewUrl.isNullOrBlank()) {
-                    return buildPreviewStream(previewUrl, cachePolicy)
-                }
-                throw e
+                lastError = e
+                trackToVideoIdCache.remove(trackId, cachedVideoId)
+            }
+        }
+
+        val candidateVideoIds = findMatchingVideoIds(trackId, track, isrc)
+            .filter { it != cachedVideoId }
+        for (videoId in candidateVideoIds) {
+            try {
+                val stream = resolveAudioForVideoId(videoId, quality, cachePolicy)
+                cacheMatchedVideoId(trackId, videoId)
+                putCached(cacheKey, stream, stream.expiresInSec)
+                return stream
+            } catch (e: IOException) {
+                lastError = e
             }
         }
 
         if (config.allowPreviewFallback && !previewUrl.isNullOrBlank()) {
             return buildPreviewStream(previewUrl, cachePolicy)
+        }
+        if (lastError != null) {
+            throw lastError
         }
         throw NetUnavailable(
             NetUnavailable.Reason.OTHER,
@@ -217,9 +233,10 @@ class SpotifyStreamResolver(
         return null
     }
 
-    private fun findMatchingVideoId(trackId: String, track: NetTrack, isrc: String?): String? {
-        trackToVideoIdCache[trackId]?.let { return it }
+    private fun findMatchingVideoId(trackId: String, track: NetTrack, isrc: String?): String? =
+        trackToVideoIdCache[trackId] ?: findMatchingVideoIds(trackId, track, isrc).firstOrNull()
 
+    private fun findMatchingVideoIds(trackId: String, track: NetTrack, isrc: String?): List<String> {
         val rawTitle = track.title.trim()
         val cleanedTitle = SpotifyTrackMatcher.normalizeTitle(rawTitle).ifBlank { rawTitle }
         val fullArtist = track.artist?.trim()?.takeIf { it.isNotBlank() }
@@ -229,7 +246,7 @@ class SpotifyStreamResolver(
             ?.trim()
             ?.takeIf { it.isNotBlank() }
 
-        val queries = buildList {
+        val titleQueries = buildList {
             if (primaryArtist != null) add("$rawTitle $primaryArtist") else add(rawTitle)
             if (cleanedTitle.lowercase() != rawTitle.lowercase()) {
                 if (primaryArtist != null) add("$cleanedTitle $primaryArtist") else add(cleanedTitle)
@@ -237,52 +254,84 @@ class SpotifyStreamResolver(
             if (fullArtist != null && fullArtist != primaryArtist) {
                 add("$rawTitle $fullArtist")
             }
-            if (!isrc.isNullOrBlank()) add(isrc.trim())
         }.distinct()
 
-        var bestOverall: SpotifyTrackMatcher.ScoredCandidate? = null
+        val scoredByVideoId = LinkedHashMap<String, SpotifyTrackMatcher.ScoredCandidate>()
+        fun recordMatches(matches: List<SpotifyTrackMatcher.ScoredCandidate>) {
+            for (m in matches) {
+                val existing = scoredByVideoId[m.candidate.videoId]
+                if (existing == null || m.score > existing.score) {
+                    scoredByVideoId[m.candidate.videoId] = m
+                }
+            }
+        }
 
-        for (query in queries) {
+        for (query in titleQueries) {
             val songCandidates = runCatching {
                 innerTube.searchCandidates(query, videosOnly = false)
             }.getOrDefault(emptyList())
-            val bestSong = SpotifyTrackMatcher.selectBestMatchWithScore(
+            val topMatches = SpotifyTrackMatcher.selectTopMatchesWithScore(
                 targetTitle = track.title,
                 targetArtist = track.artist,
                 targetAlbum = track.album,
                 targetDurationMs = track.durationMs,
                 candidates = songCandidates,
+                maxResults = MAX_CANDIDATE_VIDEO_IDS,
             )
-            if (bestSong != null && (bestOverall == null || bestSong.score > bestOverall.score)) {
-                bestOverall = bestSong
-            }
-            if (bestOverall != null && bestOverall.score >= SpotifyTrackMatcher.HIGH_CONFIDENCE_SCORE) {
-                cacheMatchedVideoId(trackId, bestOverall.candidate.videoId)
-                return bestOverall.candidate.videoId
+            recordMatches(topMatches)
+            val bestScore = scoredByVideoId.values.maxOfOrNull { it.score } ?: 0.0
+            if (bestScore >= SpotifyTrackMatcher.HIGH_CONFIDENCE_SCORE) {
+                break
             }
         }
 
-        // Fallback to YT Music Videos only if Songs search didn't find a confident match
-        if (bestOverall == null || bestOverall.score < 60.0) {
+        val currentBestScore = scoredByVideoId.values.maxOfOrNull { it.score } ?: 0.0
+        if (currentBestScore < 60.0) {
             val fallbackQuery = listOfNotNull(cleanedTitle, primaryArtist).joinToString(" ").trim()
             val videoCandidates = runCatching {
                 innerTube.searchCandidates(fallbackQuery, videosOnly = true)
             }.getOrDefault(emptyList())
-            val bestVideo = SpotifyTrackMatcher.selectBestMatchWithScore(
+            val topVideoMatches = SpotifyTrackMatcher.selectTopMatchesWithScore(
                 targetTitle = track.title,
                 targetArtist = track.artist,
                 targetAlbum = track.album,
                 targetDurationMs = track.durationMs,
                 candidates = videoCandidates,
+                maxResults = MAX_CANDIDATE_VIDEO_IDS,
             )
-            if (bestVideo != null && (bestOverall == null || bestVideo.score > bestOverall.score)) {
-                bestOverall = bestVideo
+            recordMatches(topVideoMatches)
+        }
+
+        val orderedIds = scoredByVideoId.values
+            .sortedByDescending { it.score }
+            .map { it.candidate.videoId }
+            .toMutableList()
+
+        if (orderedIds.isEmpty() && !isrc.isNullOrBlank()) {
+            val isrcCandidates = runCatching {
+                innerTube.searchCandidates(isrc.trim(), videosOnly = false)
+            }.getOrDefault(emptyList())
+            val topIsrcMatches = SpotifyTrackMatcher.selectTopMatchesWithScore(
+                targetTitle = track.title,
+                targetArtist = track.artist,
+                targetAlbum = track.album,
+                targetDurationMs = track.durationMs,
+                candidates = isrcCandidates,
+                maxResults = MAX_CANDIDATE_VIDEO_IDS,
+            )
+            if (topIsrcMatches.isNotEmpty()) {
+                topIsrcMatches.forEach { orderedIds += it.candidate.videoId }
+            } else if (track.durationMs > 0L) {
+                val durationMatch = isrcCandidates.firstOrNull { cand ->
+                    cand.durationMs > 0L && kotlin.math.abs(cand.durationMs - track.durationMs) <= 15_000L
+                }
+                if (durationMatch != null) {
+                    orderedIds += durationMatch.videoId
+                }
             }
         }
 
-        val matchedId = bestOverall?.candidate?.videoId ?: return null
-        cacheMatchedVideoId(trackId, matchedId)
-        return matchedId
+        return orderedIds.distinct().take(MAX_CANDIDATE_VIDEO_IDS)
     }
 
     private fun cacheMatchedVideoId(trackId: String, videoId: String) {
@@ -356,6 +405,7 @@ class SpotifyStreamResolver(
         val clientsToTry = nonBlocked.ifEmpty { orderedClients }
         val errors = mutableListOf<String>()
         var inferredReason: NetUnavailable.Reason? = null
+        var refreshedVisitorData = false
 
         for (profile in clientsToTry) {
             if (System.currentTimeMillis() - startedAt > MAX_RESOLVE_BUDGET_MS) {
@@ -364,7 +414,7 @@ class SpotifyStreamResolver(
                 break
             }
 
-            val response = try {
+            var response = try {
                 innerTube.player(videoId = videoId, profile = profile)
             } catch (e: IOException) {
                 if (e.message?.contains("HTTP 400") == true) innerTube.resetVisitorData()
@@ -376,8 +426,19 @@ class SpotifyStreamResolver(
                 continue
             }
 
-            val playability = response.optJSONObject("playabilityStatus")
-            val status = playability?.optString("status").orEmpty()
+            var playability = response.optJSONObject("playabilityStatus")
+            var status = playability?.optString("status").orEmpty()
+            if (status == "LOGIN_REQUIRED" && !refreshedVisitorData) {
+                refreshedVisitorData = true
+                innerTube.resetVisitorData()
+                innerTube.ensureVisitorData()
+                val retried = runCatching { innerTube.player(videoId = videoId, profile = profile) }.getOrNull()
+                if (retried != null) {
+                    response = retried
+                    playability = response.optJSONObject("playabilityStatus")
+                    status = playability?.optString("status").orEmpty()
+                }
+            }
             if (status != "OK") {
                 val reason = playability?.optString("reason").orEmpty().ifBlank { status.ifBlank { "unplayable" } }
                 inferredReason = pickHigherPriorityReason(inferredReason, classifyPlayabilityFailure(status, reason))
@@ -491,7 +552,7 @@ class SpotifyStreamResolver(
         val preferred = when (preference) {
             StreamClientPreference.AUTO -> null
             StreamClientPreference.VISIONOS -> InnerTubeBridgeClient.VISIONOS
-            StreamClientPreference.ANDROID_VR -> InnerTubeBridgeClient.ANDROID_VR_1_65_10
+            StreamClientPreference.ANDROID_VR -> InnerTubeBridgeClient.ANDROID_VR_1_61_48
             StreamClientPreference.IOS -> InnerTubeBridgeClient.IOS
         }
         val sticky = lastSuccessfulClientKey?.let { key ->
@@ -532,6 +593,7 @@ class SpotifyStreamResolver(
             val contentLength = obj.optString("contentLength").toLongOrNull()
                 ?: obj.optLong("contentLength", -1L)
             val itag = obj.optInt("itag", 0)
+            val isDrc = obj.optBoolean("isDrc", false)
 
             formats += AudioFormatCandidate(
                 itag = itag,
@@ -540,16 +602,19 @@ class SpotifyStreamResolver(
                 bitrate = bitrate,
                 contentLength = contentLength,
                 approxDurationMs = approxDurationMs,
+                isDrc = isDrc,
             )
         }
 
+        val pool = if (formats.any { !it.isDrc }) formats.filterNot { it.isDrc } else formats
+
         return when (quality) {
-            AudioQuality.LOW -> formats.sortedWith(
+            AudioQuality.LOW -> pool.sortedWith(
                 compareBy<AudioFormatCandidate> { it.bitrate <= 0 }
                     .thenBy { it.bitrate }
                     .thenByDescending { it.mimeType == "audio/mp4" },
             )
-            AudioQuality.AUTO, AudioQuality.HIGH -> formats.sortedWith(
+            AudioQuality.AUTO, AudioQuality.HIGH -> pool.sortedWith(
                 compareByDescending<AudioFormatCandidate> { it.bitrate }
                     .thenByDescending { it.mimeType == "audio/webm" || it.itag == 251 }
                     .thenByDescending { it.mimeType == "audio/mp4" || it.itag == 140 },
@@ -650,6 +715,7 @@ class SpotifyStreamResolver(
         private const val MAX_RESOLVE_BUDGET_MS = 11_500L
         private const val MAX_VIDEO_RESOLVE_BUDGET_MS = 22_000L
         private const val MAX_FORMATS_TO_PROBE = 3
+        private const val MAX_CANDIDATE_VIDEO_IDS = 3
         private const val MAX_CACHE_ENTRIES = 128
         private const val MAX_MATCH_CACHE_ENTRIES = 512
         private const val EXPIRY_SAFETY_SEC = 60L
