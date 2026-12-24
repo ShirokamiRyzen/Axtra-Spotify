@@ -565,7 +565,7 @@ class SpotifyParsersTest {
                 val req = chain.request()
                 val range = req.header("Range").orEmpty()
                 requestedRanges += range
-                val code = if (range == "bytes=1000000-1000000") 416 else 206
+                val code = if (range == "bytes=1200000-1200000") 416 else 206
                 Response.Builder()
                     .request(req)
                     .protocol(Protocol.HTTP_1_1)
@@ -586,7 +586,7 @@ class SpotifyParsersTest {
         val bridge = InnerTubeBridgeClient(cfg, plainProbeHttp = fakeProbeHttp)
         val status = bridge.probeRange("https://cdn.example.com/audio.m4a", contentLength = -1L)
         assertEquals(206, status)
-        assertEquals(listOf("bytes=1000000-1000000", "bytes=0-1023"), requestedRanges)
+        assertEquals(listOf("bytes=1200000-1200000", "bytes=0-1023"), requestedRanges)
     }
 
     @Test

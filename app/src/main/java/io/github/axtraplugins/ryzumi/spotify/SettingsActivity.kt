@@ -774,7 +774,7 @@ class SettingsActivity : Activity() {
         runCatching { packageManager.getPackageInfo(packageName, 0).versionName }
             .getOrNull()
             ?.takeIf { it.isNotBlank() }
-            ?: "1.3.1"
+            ?: "1.3.2"
 
     private fun requestNotificationPermissionIfNeeded() {
         if (Build.VERSION.SDK_INT >= 33 &&

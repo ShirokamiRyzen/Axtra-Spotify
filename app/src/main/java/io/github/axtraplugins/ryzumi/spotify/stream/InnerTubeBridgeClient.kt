@@ -78,13 +78,47 @@ class InnerTubeBridgeClient(
         visitorDataFetchedAtMs = 0L
     }
 
-    fun ensureVisitorData(): String? {
+    fun ensureVisitorData(
+        profile: ClientProfile = VISIONOS,
+        forceRefresh: Boolean = false,
+    ): String? {
         val existing = cachedAnonymousVisitorData
-        if (!existing.isNullOrBlank() && System.currentTimeMillis() - visitorDataFetchedAtMs < VISITOR_DATA_TTL_MS) {
+        if (!forceRefresh &&
+            !existing.isNullOrBlank() &&
+            System.currentTimeMillis() - visitorDataFetchedAtMs < VISITOR_DATA_TTL_MS
+        ) {
             return existing
         }
-        return fetchVisitorDataFromUrl("https://music.youtube.com/sw.js_data")
+        return fetchStreamVisitorData(profile)
+            ?: fetchVisitorDataFromUrl("https://music.youtube.com/sw.js_data")
             ?: fetchVisitorDataFromUrl("https://www.youtube.com/sw.js_data")
+    }
+
+    internal fun fetchStreamVisitorData(profile: ClientProfile = VISIONOS): String? {
+        val body = JSONObject().apply {
+            put("context", profile.buildContextJson(hl = "en", gl = "US", visitorData = null))
+        }
+        val req = Request.Builder()
+            .url("${profile.apiBaseUrl}visitor_id?prettyPrint=false")
+            .header("User-Agent", profile.userAgent)
+            .header("X-YouTube-Client-Name", profile.clientId)
+            .header("X-YouTube-Client-Version", profile.clientVersion)
+            .post(body.toString().toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        return runCatching {
+            http.newCall(req).execute().use { response ->
+                if (!response.isSuccessful) return@use null
+                val raw = response.body?.string().orEmpty()
+                val vd = JSONObject(raw).optJSONObject("responseContext")
+                    ?.optString("visitorData")
+                    ?.takeIf { it.isNotBlank() }
+                if (vd != null) {
+                    cachedAnonymousVisitorData = vd
+                    visitorDataFetchedAtMs = System.currentTimeMillis()
+                }
+                vd
+            }
+        }.getOrNull()
     }
 
     private fun fetchVisitorDataFromUrl(url: String): String? {
@@ -489,9 +523,9 @@ class InnerTubeBridgeClient(
         headers: Map<String, String> = emptyMap(),
     ): Int {
         val probeOffset = when {
-            contentLength > UNCHECKED_PREFIX_BYTES -> contentLength - 1L
-            contentLength in 1L..UNCHECKED_PREFIX_BYTES -> contentLength - 1L
-            else -> UNCHECKED_PREFIX_BYTES
+            contentLength > PROBE_AT_BYTES -> PROBE_AT_BYTES
+            contentLength > 0L -> contentLength - 1L
+            else -> PROBE_AT_BYTES
         }
         val code = executeRangeProbe(url, "bytes=$probeOffset-$probeOffset", headers)
         if (code == 416 && probeOffset > 0L) {
@@ -511,7 +545,15 @@ class InnerTubeBridgeClient(
             .get()
         for ((k, v) in headers) reqBuilder.header(k, v)
         return try {
-            plainProbeHttp.newCall(reqBuilder.build()).execute().use { it.code }
+            plainProbeHttp.newCall(reqBuilder.build()).execute().use { response ->
+                if (response.code in 200..299) {
+                    val contentType = response.header("Content-Type").orEmpty()
+                    if (contentType.startsWith("text/html", ignoreCase = true)) {
+                        return@use -1
+                    }
+                }
+                response.code
+            }
         } catch (_: IOException) {
             -1
         }
@@ -539,11 +581,13 @@ class InnerTubeBridgeClient(
         } else {
             cachedAnonymousVisitorData
         }
+        val hl = if (isCatalogClient) config.languageCode else "en"
+        val gl = if (isCatalogClient) config.countryCode else "US"
         body.put(
             "context",
             profile.buildContextJson(
-                hl = config.languageCode,
-                gl = config.countryCode,
+                hl = hl,
+                gl = gl,
                 visitorData = visitorData,
             ),
         )
@@ -572,11 +616,14 @@ class InnerTubeBridgeClient(
         val reqBuilder = Request.Builder()
             .url(url)
             .header("User-Agent", profile.userAgent)
-            .header("X-Goog-Api-Format-Version", "1")
             .header("X-YouTube-Client-Name", profile.clientId)
             .header("X-YouTube-Client-Version", profile.clientVersion)
-            .header("Accept-Language", "${config.languageCode},en;q=0.9")
             .post(body.toString().toRequestBody(JSON_MEDIA_TYPE))
+
+        if (isCatalogClient) {
+            reqBuilder.header("X-Goog-Api-Format-Version", "1")
+            reqBuilder.header("Accept-Language", "${config.languageCode},en;q=0.9")
+        }
 
         profile.origin?.let {
             reqBuilder.header("Origin", it)
@@ -795,9 +842,21 @@ class InnerTubeBridgeClient(
         private const val API_MUSIC = "https://music.youtube.com/youtubei/v1/"
         private const val API_YOUTUBEI = "https://youtubei.googleapis.com/youtubei/v1/"
         private const val API_WWW = "https://www.youtube.com/youtubei/v1/"
-        private const val UNCHECKED_PREFIX_BYTES = 1_000_000L
-        private const val VISITOR_DATA_TTL_MS = 12 * 3_600_000L
+        private const val PROBE_AT_BYTES = 1_200_000L
+        private const val VISITOR_DATA_TTL_MS = 24 * 3_600_000L
         private const val WEB_REMIX_BACKOFF_MS = 5 * 60 * 1000L
+
+        internal fun isCutExperimentUrl(url: String): Boolean {
+            val query = url.substringAfter('?', "")
+            if (query.isEmpty()) return false
+            return query.split('&')
+                .mapNotNull { kv -> kv.split('=', limit = 2).takeIf { it.size == 2 && it[0] == "fexp" }?.get(1) }
+                .any { v ->
+                    v.replace("%2C", ",", ignoreCase = true)
+                        .split(',')
+                        .any { it == "52227522" }
+                }
+        }
         private const val WEB_CHROME_USER_AGENT =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
         private val YT_INITIAL_DATA_MARKERS = listOf(

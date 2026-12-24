@@ -21,6 +21,7 @@ import java.util.concurrent.ConcurrentHashMap
 class SpotifyStreamResolver(
     private val innerTube: InnerTubeBridgeClient,
     private val config: SpotifyConfig,
+    private val invidious: InvidiousFallbackClient = InvidiousFallbackClient(),
 ) {
     private data class CachedStream(
         val stream: NetStream,
@@ -73,6 +74,7 @@ class SpotifyStreamResolver(
         failedClientsUntil.clear()
         lastSuccessfulClientKey = null
         innerTube.clearSession()
+        invidious.clearCache()
     }
 
     @Throws(IOException::class)
@@ -391,133 +393,323 @@ class SpotifyStreamResolver(
         )
     }
 
+    private data class ProbeResult(
+        val headers: Map<String, String>?,
+        val saw403: Boolean,
+    )
+
     @Throws(IOException::class)
     private fun resolveAudioForVideoId(
         videoId: String,
         quality: AudioQuality,
         cachePolicy: NetStream.Cache,
     ): NetStream {
-        innerTube.ensureVisitorData()
-
         val startedAt = System.currentTimeMillis()
-        val orderedClients = buildClientOrder(config.streamClient)
-        val nonBlocked = orderedClients.filterNot { isTemporarilyBlocked(videoId, it.key) }
-        val clientsToTry = nonBlocked.ifEmpty { orderedClients }
+        val innerTubeDeadlineMs = startedAt + (MAX_RESOLVE_BUDGET_MS - INVIDIOUS_RESERVE_MS)
         val errors = mutableListOf<String>()
         var inferredReason: NetUnavailable.Reason? = null
-        var refreshedVisitorData = false
 
-        for (profile in clientsToTry) {
-            if (System.currentTimeMillis() - startedAt > MAX_RESOLVE_BUDGET_MS) {
-                if (inferredReason == null) inferredReason = NetUnavailable.Reason.BUSY
-                errors += "timeout budget reached before ${profile.key}"
-                break
-            }
+        val useVisionRotation = config.streamClient == StreamClientPreference.AUTO ||
+            config.streamClient == StreamClientPreference.VISIONOS
 
-            var response = try {
-                innerTube.player(videoId = videoId, profile = profile)
-            } catch (e: IOException) {
-                if (e.message?.contains("HTTP 400") == true) innerTube.resetVisitorData()
-                if (e.message?.contains("HTTP 429") == true || e.message?.contains("HTTP 503") == true) {
-                    inferredReason = pickHigherPriorityReason(inferredReason, NetUnavailable.Reason.BUSY)
+        val visionKeys = setOf(
+            InnerTubeBridgeClient.VISIONOS.key,
+            InnerTubeBridgeClient.VISIONOS_1_02.key,
+        )
+
+        // Phase 1: Rustify VisionOS + Visitor ID rotation (for fexp=52227522 1MB CDN cuts & LOGIN_REQUIRED)
+        if (useVisionRotation) {
+            val baseVision = listOf(
+                InnerTubeBridgeClient.VISIONOS,
+                InnerTubeBridgeClient.VISIONOS_1_02,
+            )
+            val stickyVision = lastSuccessfulClientKey?.let { k -> baseVision.find { it.key == k } }
+            val visionProfiles = buildList {
+                stickyVision?.let(::add)
+                addAll(baseVision)
+            }.distinctBy { it.key }
+
+            for (attempt in 1..MAX_VISITOR_ROTATIONS) {
+                if (System.currentTimeMillis() > innerTubeDeadlineMs) {
+                    if (inferredReason == null) inferredReason = NetUnavailable.Reason.BUSY
+                    errors += "timeout budget reached during visionOS attempt $attempt"
+                    break
                 }
-                markClientFailed(videoId, profile.key)
-                errors += "${profile.key}: ${e.message}"
-                continue
-            }
 
-            var playability = response.optJSONObject("playabilityStatus")
-            var status = playability?.optString("status").orEmpty()
-            if (status == "LOGIN_REQUIRED" && !refreshedVisitorData) {
-                refreshedVisitorData = true
-                innerTube.resetVisitorData()
-                innerTube.ensureVisitorData()
-                val retried = runCatching { innerTube.player(videoId = videoId, profile = profile) }.getOrNull()
-                if (retried != null) {
-                    response = retried
-                    playability = response.optJSONObject("playabilityStatus")
-                    status = playability?.optString("status").orEmpty()
+                innerTube.ensureVisitorData(visionProfiles.first(), forceRefresh = attempt > 1)
+                var sawCdn403 = false
+                var loginRequiredCount = 0
+
+                for (profile in visionProfiles) {
+                    if (System.currentTimeMillis() > innerTubeDeadlineMs) break
+
+                    val response = try {
+                        innerTube.player(videoId = videoId, profile = profile)
+                    } catch (e: IOException) {
+                        if (e.message?.contains("HTTP 400") == true) innerTube.resetVisitorData()
+                        if (e.message?.contains("HTTP 429") == true || e.message?.contains("HTTP 503") == true) {
+                            inferredReason = pickHigherPriorityReason(inferredReason, NetUnavailable.Reason.BUSY)
+                        }
+                        errors += "${profile.key}#${attempt}: ${e.message}"
+                        continue
+                    }
+
+                    val playability = response.optJSONObject("playabilityStatus")
+                    val status = playability?.optString("status").orEmpty()
+                    if (status != "OK") {
+                        if (status == "LOGIN_REQUIRED") loginRequiredCount++
+                        val reason = playability?.optString("reason").orEmpty().ifBlank { status.ifBlank { "unplayable" } }
+                        inferredReason = pickHigherPriorityReason(inferredReason, classifyPlayabilityFailure(status, reason))
+                        errors += "${profile.key}#${attempt}: $reason"
+                        continue
+                    }
+
+                    val expectedDurationMs = response.optJSONObject("videoDetails")
+                        ?.optString("lengthSeconds")
+                        ?.toLongOrNull()
+                        ?.takeIf { it > 0 }
+                        ?.times(1000L)
+
+                    val streamingData = response.optJSONObject("streamingData")
+                    if (streamingData == null) {
+                        errors += "${profile.key}#${attempt}: missing streamingData"
+                        continue
+                    }
+
+                    val apiExpireSec = streamingData.optString("expiresInSeconds").toLongOrNull()
+                        ?: streamingData.optLong("expiresInSeconds", -1L).takeIf { it > 0 }
+                    val loudnessLufs = extractLoudnessLufs(response)
+                    val candidates = extractAudioCandidates(streamingData, expectedDurationMs, quality)
+
+                    for (candidate in candidates.take(MAX_FORMATS_TO_PROBE)) {
+                        if (System.currentTimeMillis() > innerTubeDeadlineMs) break
+                        val probe = probeHeadersWithStatus(candidate.url, candidate.contentLength, profile)
+                        if (probe.headers != null) {
+                            val expiresInSec = resolveExpireSeconds(apiExpireSec, candidate.url)
+                            lastSuccessfulClientKey = profile.key
+                            return NetStream(
+                                uri = candidate.url,
+                                mimeType = candidate.mimeType,
+                                bitrate = candidate.bitrate,
+                                contentLength = candidate.contentLength,
+                                expiresInSec = expiresInSec,
+                                headers = probe.headers,
+                                loudnessLufs = loudnessLufs,
+                                format = NetStream.Format.FILE,
+                                cache = cachePolicy,
+                            )
+                        }
+                        if (probe.saw403) {
+                            sawCdn403 = true
+                        }
+                    }
+
+                    // HLS fallback
+                    val hlsUrl = streamingData.optString("hlsManifestUrl").takeIf { it.startsWith("https://") }
+                    if (hlsUrl != null && System.currentTimeMillis() <= innerTubeDeadlineMs) {
+                        val hlsHeaders: Map<String, String>? = when {
+                            innerTube.probeHlsManifest(hlsUrl) -> emptyMap()
+                            else -> {
+                                val uaHeaders = mapOf("User-Agent" to profile.userAgent)
+                                if (innerTube.probeHlsManifest(hlsUrl, uaHeaders)) uaHeaders else null
+                            }
+                        }
+                        if (hlsHeaders != null) {
+                            val expiresInSec = resolveExpireSeconds(apiExpireSec, hlsUrl)
+                            lastSuccessfulClientKey = profile.key
+                            return NetStream(
+                                uri = hlsUrl,
+                                mimeType = "application/vnd.apple.mpegurl",
+                                bitrate = 0,
+                                contentLength = -1L,
+                                expiresInSec = expiresInSec,
+                                headers = hlsHeaders,
+                                loudnessLufs = loudnessLufs,
+                                format = NetStream.Format.HLS,
+                                cache = cachePolicy,
+                            )
+                        }
+                    }
+
+                    val cutNote = if (sawCdn403) " (CDN 403)" else ""
+                    errors += "${profile.key}#${attempt}: stream probe rejected$cutNote"
+                }
+
+                val allLoginRequired = loginRequiredCount == visionProfiles.size
+                if ((sawCdn403 || allLoginRequired) && attempt < MAX_VISITOR_ROTATIONS) {
+                    innerTube.resetVisitorData()
+                } else {
+                    break
                 }
             }
-            if (status != "OK") {
-                val reason = playability?.optString("reason").orEmpty().ifBlank { status.ifBlank { "unplayable" } }
-                inferredReason = pickHigherPriorityReason(inferredReason, classifyPlayabilityFailure(status, reason))
-                markClientFailed(videoId, profile.key)
-                errors += "${profile.key}: $reason"
-                continue
-            }
+        }
 
-            val expectedDurationMs = response.optJSONObject("videoDetails")
-                ?.optString("lengthSeconds")
-                ?.toLongOrNull()
-                ?.takeIf { it > 0 }
-                ?.times(1000L)
+        // Phase 2: Secondary InnerTube clients
+        val orderedClients = buildClientOrder(config.streamClient)
+            .let { list -> if (useVisionRotation) list.filterNot { it.key in visionKeys } else list }
+        val nonBlocked = orderedClients.filterNot { isTemporarilyBlocked(videoId, it.key) }
+        val clientsToTry = nonBlocked.ifEmpty { orderedClients }
 
-            val streamingData = response.optJSONObject("streamingData")
-            if (streamingData == null) {
-                markClientFailed(videoId, profile.key)
-                errors += "${profile.key}: missing streamingData"
-                continue
-            }
+        if (clientsToTry.isNotEmpty() && System.currentTimeMillis() <= innerTubeDeadlineMs) {
+            innerTube.ensureVisitorData(clientsToTry.first())
+            var refreshedVisitorData = false
 
-            val apiExpireSec = streamingData.optString("expiresInSeconds").toLongOrNull()
-                ?: streamingData.optLong("expiresInSeconds", -1L).takeIf { it > 0 }
-            val loudnessLufs = extractLoudnessLufs(response)
-            val candidates = extractAudioCandidates(streamingData, expectedDurationMs, quality)
+            for (profile in clientsToTry) {
+                if (System.currentTimeMillis() > innerTubeDeadlineMs) {
+                    if (inferredReason == null) inferredReason = NetUnavailable.Reason.BUSY
+                    errors += "timeout budget reached before ${profile.key}"
+                    break
+                }
 
-            for (candidate in candidates.take(MAX_FORMATS_TO_PROBE)) {
-                if (System.currentTimeMillis() - startedAt > MAX_RESOLVE_BUDGET_MS) break
-                val acceptedHeaders = probeHeaders(candidate.url, candidate.contentLength, profile) ?: continue
-                val expiresInSec = resolveExpireSeconds(apiExpireSec, candidate.url)
-                lastSuccessfulClientKey = profile.key
-                return NetStream(
-                    uri = candidate.url,
-                    mimeType = candidate.mimeType,
-                    bitrate = candidate.bitrate,
-                    contentLength = candidate.contentLength,
-                    expiresInSec = expiresInSec,
-                    headers = acceptedHeaders,
-                    loudnessLufs = loudnessLufs,
-                    format = NetStream.Format.FILE,
-                    cache = cachePolicy,
-                )
-            }
+                var response = try {
+                    innerTube.player(videoId = videoId, profile = profile)
+                } catch (e: IOException) {
+                    if (e.message?.contains("HTTP 400") == true) innerTube.resetVisitorData()
+                    if (e.message?.contains("HTTP 429") == true || e.message?.contains("HTTP 503") == true) {
+                        inferredReason = pickHigherPriorityReason(inferredReason, NetUnavailable.Reason.BUSY)
+                    }
+                    markClientFailed(videoId, profile.key)
+                    errors += "${profile.key}: ${e.message}"
+                    continue
+                }
 
-            // HLS fallback
-            val hlsUrl = streamingData.optString("hlsManifestUrl").takeIf { it.startsWith("https://") }
-            if (hlsUrl != null && System.currentTimeMillis() - startedAt <= MAX_RESOLVE_BUDGET_MS) {
-                val hlsHeaders: Map<String, String>? = when {
-                    innerTube.probeHlsManifest(hlsUrl) -> emptyMap()
-                    else -> {
-                        val uaHeaders = mapOf("User-Agent" to profile.userAgent)
-                        if (innerTube.probeHlsManifest(hlsUrl, uaHeaders)) uaHeaders else null
+                var playability = response.optJSONObject("playabilityStatus")
+                var status = playability?.optString("status").orEmpty()
+                if (status == "LOGIN_REQUIRED" && !refreshedVisitorData) {
+                    refreshedVisitorData = true
+                    innerTube.resetVisitorData()
+                    innerTube.ensureVisitorData(profile, forceRefresh = true)
+                    val retried = runCatching { innerTube.player(videoId = videoId, profile = profile) }.getOrNull()
+                    if (retried != null) {
+                        response = retried
+                        playability = response.optJSONObject("playabilityStatus")
+                        status = playability?.optString("status").orEmpty()
                     }
                 }
-                if (hlsHeaders != null) {
-                    val expiresInSec = resolveExpireSeconds(apiExpireSec, hlsUrl)
+                if (status != "OK") {
+                    val reason = playability?.optString("reason").orEmpty().ifBlank { status.ifBlank { "unplayable" } }
+                    inferredReason = pickHigherPriorityReason(inferredReason, classifyPlayabilityFailure(status, reason))
+                    markClientFailed(videoId, profile.key)
+                    errors += "${profile.key}: $reason"
+                    continue
+                }
+
+                val expectedDurationMs = response.optJSONObject("videoDetails")
+                    ?.optString("lengthSeconds")
+                    ?.toLongOrNull()
+                    ?.takeIf { it > 0 }
+                    ?.times(1000L)
+
+                val streamingData = response.optJSONObject("streamingData")
+                if (streamingData == null) {
+                    markClientFailed(videoId, profile.key)
+                    errors += "${profile.key}: missing streamingData"
+                    continue
+                }
+
+                val apiExpireSec = streamingData.optString("expiresInSeconds").toLongOrNull()
+                    ?: streamingData.optLong("expiresInSeconds", -1L).takeIf { it > 0 }
+                val loudnessLufs = extractLoudnessLufs(response)
+                val candidates = extractAudioCandidates(streamingData, expectedDurationMs, quality)
+
+                for (candidate in candidates.take(MAX_FORMATS_TO_PROBE)) {
+                    if (System.currentTimeMillis() > innerTubeDeadlineMs) break
+                    val acceptedHeaders = probeHeaders(candidate.url, candidate.contentLength, profile) ?: continue
+                    val expiresInSec = resolveExpireSeconds(apiExpireSec, candidate.url)
                     lastSuccessfulClientKey = profile.key
                     return NetStream(
-                        uri = hlsUrl,
-                        mimeType = "application/vnd.apple.mpegurl",
-                        bitrate = 0,
-                        contentLength = -1L,
+                        uri = candidate.url,
+                        mimeType = candidate.mimeType,
+                        bitrate = candidate.bitrate,
+                        contentLength = candidate.contentLength,
                         expiresInSec = expiresInSec,
-                        headers = hlsHeaders,
+                        headers = acceptedHeaders,
                         loudnessLufs = loudnessLufs,
-                        format = NetStream.Format.HLS,
+                        format = NetStream.Format.FILE,
                         cache = cachePolicy,
                     )
                 }
-            }
 
-            markClientFailed(videoId, profile.key)
-            errors += "${profile.key}: stream probe rejected"
+                // HLS fallback
+                val hlsUrl = streamingData.optString("hlsManifestUrl").takeIf { it.startsWith("https://") }
+                if (hlsUrl != null && System.currentTimeMillis() <= innerTubeDeadlineMs) {
+                    val hlsHeaders: Map<String, String>? = when {
+                        innerTube.probeHlsManifest(hlsUrl) -> emptyMap()
+                        else -> {
+                            val uaHeaders = mapOf("User-Agent" to profile.userAgent)
+                            if (innerTube.probeHlsManifest(hlsUrl, uaHeaders)) uaHeaders else null
+                        }
+                    }
+                    if (hlsHeaders != null) {
+                        val expiresInSec = resolveExpireSeconds(apiExpireSec, hlsUrl)
+                        lastSuccessfulClientKey = profile.key
+                        return NetStream(
+                            uri = hlsUrl,
+                            mimeType = "application/vnd.apple.mpegurl",
+                            bitrate = 0,
+                            contentLength = -1L,
+                            expiresInSec = expiresInSec,
+                            headers = hlsHeaders,
+                            loudnessLufs = loudnessLufs,
+                            format = NetStream.Format.HLS,
+                            cache = cachePolicy,
+                        )
+                    }
+                }
+
+                markClientFailed(videoId, profile.key)
+                errors += "${profile.key}: stream probe rejected"
+            }
         }
+
+        // Phase 3: Invidious + Invidious Companion fallback
+        val remainingBudget = (MAX_RESOLVE_BUDGET_MS - (System.currentTimeMillis() - startedAt)).coerceAtLeast(4_000L)
+        val invidiousResolved = invidious.resolveAudio(
+            videoId = videoId,
+            preferOpus = quality != AudioQuality.LOW,
+            budgetMs = remainingBudget,
+        )
+        if (invidiousResolved != null) {
+            val headers = if (innerTube.probePlainRange(invidiousResolved.url, invidiousResolved.contentLength) in 200..299) {
+                emptyMap()
+            } else {
+                mapOf("User-Agent" to InvidiousFallbackClient.USER_AGENT)
+            }
+            return NetStream(
+                uri = invidiousResolved.url,
+                mimeType = invidiousResolved.mimeType,
+                bitrate = invidiousResolved.bitrate,
+                contentLength = invidiousResolved.contentLength,
+                expiresInSec = resolveExpireSeconds(null, invidiousResolved.url),
+                headers = headers,
+                loudnessLufs = null,
+                format = NetStream.Format.FILE,
+                cache = cachePolicy,
+            )
+        }
+        errors += "invidious: no playable stream"
 
         throw NetUnavailable(
             inferredReason ?: NetUnavailable.Reason.OTHER,
             "Unable to resolve playable audio stream for $videoId (${errors.joinToString("; ")})",
         )
+    }
+
+    private fun probeHeadersWithStatus(
+        url: String,
+        contentLength: Long,
+        profile: InnerTubeBridgeClient.ClientProfile,
+    ): ProbeResult {
+        val plainCode = innerTube.probePlainRange(url, contentLength)
+        if (plainCode in 200..299) {
+            return ProbeResult(emptyMap(), saw403 = false)
+        }
+        val uaHeaders = mapOf("User-Agent" to profile.userAgent)
+        val uaCode = innerTube.probeRange(url, contentLength, uaHeaders)
+        if (uaCode in 200..299) {
+            return ProbeResult(uaHeaders, saw403 = false)
+        }
+        return ProbeResult(null, saw403 = plainCode == 403 || uaCode == 403)
     }
 
     private fun probeHeaders(
@@ -712,7 +904,9 @@ class SpotifyStreamResolver(
     }
 
     companion object {
-        private const val MAX_RESOLVE_BUDGET_MS = 11_500L
+        private const val MAX_RESOLVE_BUDGET_MS = 16_000L
+        private const val INVIDIOUS_RESERVE_MS = 5_500L
+        private const val MAX_VISITOR_ROTATIONS = 3
         private const val MAX_VIDEO_RESOLVE_BUDGET_MS = 22_000L
         private const val MAX_FORMATS_TO_PROBE = 3
         private const val MAX_CANDIDATE_VIDEO_IDS = 3
